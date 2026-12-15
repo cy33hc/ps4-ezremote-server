@@ -2,6 +2,16 @@
 #include <string.h>
 #include <stddef.h>
 #include <string>
+#include <pthread.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdarg>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <unistd.h>
 #include <json-c/json.h>
 #include "http/httplib.h"
 #include "server/http_server.h"
@@ -52,9 +62,11 @@ Server *svr;
 int http_server_port = 6701;
 static pthread_t bg_download_thread;
 static uint64_t g_dl_offset;
-static bool stop_download = false;
+// Read by the parallel download worker threads as well, so the flags they
+// watch for shutdown and rest-mode pauses are atomic.
+static std::atomic<bool> stop_download{false};
 static bool stop_server = false;
-static bool in_rest_mode = false;
+static std::atomic<bool> in_rest_mode{false};
 static pthread_mutex_t download_pause_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t download_pause_cond = PTHREAD_COND_INITIALIZER;
 int ezremote_client_port = 8080;
@@ -398,6 +410,461 @@ namespace HttpServer
         sceLncUtilLaunchApp(titleId, NULL, &param);
     }
 
+    // ---- Parallel chunked download ----
+    //
+    // Ports the parallel downloader from switch-ezremote-client: the file is
+    // split into 1 MB chunks and handed out, in order, to the worker threads.
+    // Each worker handles exactly one chunk: it downloads it through its own
+    // pooled connection, then writes it into the shared "<dest>.tmp" part
+    // file through one shared FILE*, strictly in chunk order. The reads and
+    // the writes overlap: while one worker holds the part-file lock and
+    // writes its chunk, the others are already fetching the next chunks from
+    // the network.
+    //
+    // The thread slots are recycled round-robin: as soon as a worker
+    // finishes, a replacement is started into the freed slot, so the number
+    // of active workers stays at the configured thread count for the whole
+    // run. Every chunk therefore gets a fresh pooled connection instead of
+    // one connection being stretched over the entire file.
+    //
+    // Because the writes happen in order, the part file always grows
+    // sequentially and needs no pre-allocation pass: every offset is
+    // materialized by the single thread writing it, right before the chunk
+    // lands. The resume state is therefore just one counter - the number of
+    // chunks fully written - persisted in a "<part>.state" sidecar file.
+
+    struct ParallelJob
+    {
+        HostInfo host_info;      // workers acquire their own connections from the pool
+        const char *src;
+        uint64_t total_size;
+        uint64_t num_chunks;
+        char error[256];         // first failure reason, for the notification
+        FILE *file;              // shared part-file handle, opened by the caller
+        FILE *state_file;        // shared progress sidecar handle, may be nullptr
+        std::mutex state_mutex;  // guards error[] and progress
+        uint64_t progress;       // bytes downloaded during this run
+    };
+
+    // One recycled worker slot. The worker marks the slot done when it
+    // returns; its connection is already back in the pool by then (it is
+    // released before the slot-release guard runs), so the replacement
+    // thread can pick the connection up again.
+    struct ParallelSlot
+    {
+        ParallelJob *job;
+        std::atomic<bool> done;
+    };
+
+    // Every block is one range request (or one FTP REST+RETR / SMB read
+    // sequence), so small blocks pay that per-request setup far too often.
+    // 1 MB matches the largest single write the clients perform and keeps
+    // the per-thread buffer small.
+    #define PARALLEL_DOWNLOAD_CHUNK_SIZE (1024 * 1024)
+    #define PARALLEL_DOWNLOAD_RETRIES 3
+
+    // Serializes access to the shared part/state file handles: all threads
+    // write through one FILE each, so seek+write+flush must happen as one
+    // atomic step across threads. It also guards the write-order condition
+    // variable below.
+    static std::mutex parallel_file_mutex;
+    static std::condition_variable parallel_write_cv;
+
+    // Chunk hand-out and write-order counters, plus the pipeline stop flag.
+    // With in-order writes a chunk that cannot be fetched must not be
+    // skipped, so one failed chunk stops the whole run; the next run
+    // resumes from it.
+    static std::atomic<uint64_t> parallel_next_chunk{0};
+    static std::atomic<uint64_t> parallel_next_write{0};
+    static std::atomic<bool> parallel_abort{false};
+
+    // Failure reason of the last parallel download; surfaced by the
+    // download thread's failure notification.
+    static char parallel_error[256];
+
+    static void ParallelJobError(ParallelJob *job, const char *fmt, ...)
+    {
+        std::lock_guard<std::mutex> lock(job->state_mutex);
+        if (job->error[0] == '\0')
+        {
+            va_list args;
+            va_start(args, fmt);
+            vsnprintf(job->error, sizeof(job->error), fmt, args);
+            va_end(args);
+        }
+    }
+
+    // Stops the pipeline and wakes every thread waiting for its write turn.
+    static void ParallelStop()
+    {
+        parallel_abort = true;
+        parallel_file_mutex.lock();
+        parallel_write_cv.notify_all();
+        parallel_file_mutex.unlock();
+    }
+
+    static void ParallelProgressAdd(ParallelJob *job, uint64_t bytes)
+    {
+        std::lock_guard<std::mutex> lock(job->state_mutex);
+        job->progress += bytes;
+    }
+
+    static void *ParallelChunkThread(void *argp)
+    {
+        ParallelSlot *slot = (ParallelSlot *)argp;
+        ParallelJob *job = slot->job;
+
+        // Declared before the client is released so it is destroyed last:
+        // the connection returns to the pool first, and only then is the
+        // slot marked free for its round-robin replacement.
+        struct SlotRelease
+        {
+            ParallelSlot *slot;
+            ~SlotRelease() { slot->done.store(true); }
+        } slot_release{slot};
+
+        // Each chunk is fetched through its own pooled connection. A failed
+        // acquire means the site is unreachable, which no replacement thread
+        // can work around either, so the run stops instead of cycling.
+        RemoteClient *client = AcquireRemoteClient(job->host_info, true);
+        if (client == nullptr)
+        {
+            ParallelJobError(job, "no connection available for a worker");
+            ParallelStop();
+            return nullptr;
+        }
+
+        bool client_ok = false;
+        char *buffer = (char *)malloc(PARALLEL_DOWNLOAD_CHUNK_SIZE);
+        if (buffer == nullptr)
+        {
+            ParallelJobError(job, "worker out of memory");
+            ParallelStop();
+            ReleaseRemoteClient(client, false);
+            return nullptr;
+        }
+
+        // One chunk per worker: the orchestrator starts a replacement as
+        // soon as this thread returns. Chunks are handed out in order, so
+        // the write order matches the file order and the part file grows
+        // sequentially.
+        uint64_t index = parallel_next_chunk.fetch_add(1);
+        if (index < job->num_chunks)
+        {
+            const uint64_t chunk_size = PARALLEL_DOWNLOAD_CHUNK_SIZE;
+            uint64_t offset = index * chunk_size;
+            uint64_t to_read = MIN(chunk_size, job->total_size - offset);
+            int attempts = PARALLEL_DOWNLOAD_RETRIES + 1;
+
+            // Fetch the chunk with no lock held: this is what overlaps with
+            // the other workers writing the chunks ahead of this one.
+            bool downloaded = false;
+            for (int attempt = 0; attempt < attempts; attempt++)
+            {
+                if (stop_download || in_rest_mode || parallel_abort)
+                    break;
+
+                // The range request streams into this worker's chunk buffer.
+                uint64_t got = 0;
+                httplib::DataSink sink;
+                sink.write = [&buffer, &got, to_read](const char *data, size_t len) -> bool
+                {
+                    if (got + len > to_read)
+                        return false;
+                    memcpy(buffer + got, data, len);
+                    got += len;
+                    return true;
+                };
+
+                if (client->GetRange(job->src, sink, to_read, offset) == 1)
+                {
+                    downloaded = true;
+                    break;
+                }
+
+                ParallelJobError(job, "chunk %llu at %llu: %s",
+                                 (unsigned long long)index, (unsigned long long)offset, client->LastResponse());
+                if (attempt + 1 < attempts)
+                    usleep(1000 * 1000);
+            }
+
+            if (!downloaded)
+            {
+                ParallelStop(); // in-order writes: a missing chunk cannot be skipped
+            }
+            else
+            {
+                client_ok = true;
+                ParallelProgressAdd(job, to_read);
+
+                // Write the chunk once every preceding chunk is on disk.
+                // While this worker waits for its turn, the others are
+                // downloading the chunks behind it. The timed wait lets a
+                // stop or a rest-mode pause be noticed even though those
+                // are not signalled on the condition variable.
+                {
+                    std::unique_lock<std::mutex> lk(parallel_file_mutex);
+                    while (parallel_next_write.load() < index && !parallel_abort &&
+                           !stop_download && !in_rest_mode)
+                        parallel_write_cv.wait_for(lk, std::chrono::milliseconds(250));
+
+                    if (!parallel_abort && !stop_download && !in_rest_mode &&
+                        parallel_next_write.load() >= index)
+                    {
+                        int wrote = (FS::Seek(job->file, offset) == 0)
+                                        ? FS::Write(job->file, buffer, (uint32_t)to_read)
+                                        : -1;
+                        if (wrote != (int)to_read)
+                        {
+                            ParallelJobError(job, "chunk %llu at %llu: write failed: %s",
+                                             (unsigned long long)index, (unsigned long long)offset, strerror(errno));
+                            parallel_abort = true;
+                            parallel_write_cv.notify_all();
+                        }
+                        else
+                        {
+                            fflush(job->file);
+
+                            // Optional progress sidecar. When it is
+                            // unavailable the download still runs, it just
+                            // cannot resume across runs.
+                            if (job->state_file != nullptr)
+                            {
+                                uint64_t completed = index + 1;
+                                FS::Seek(job->state_file, 0);
+                                FS::Write(job->state_file, &completed, sizeof(completed));
+                                fflush(job->state_file);
+                            }
+
+                            parallel_next_write.store(index + 1);
+                            parallel_write_cv.notify_all();
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            // No chunks left: the connection was never used, keep it.
+            client_ok = true;
+        }
+
+        free(buffer);
+        ReleaseRemoteClient(client, client_ok);
+        return nullptr;
+    }
+
+    // Downloads one queued item as parallel chunks into the "<temp_file>"
+    // part file. Returns 1 when the file is complete and has been moved to
+    // dest_path, 0 otherwise. On 0 the part file and its state sidecar are
+    // kept so the next run can resume from the first chunk that is missing;
+    // parallel_error holds the failure reason then.
+    static int DownloadFileParallel(BgDownloadData &item, const char *temp_file)
+    {
+        std::string part = temp_file;
+        std::string state = part + ".state";
+        parallel_error[0] = '\0';
+
+        int num_threads = parallel_download_threads;
+        if (num_threads < 1)
+            num_threads = 1;
+        if (num_threads > MAX_PARALLEL_DOWNLOAD_THREADS)
+            num_threads = MAX_PARALLEL_DOWNLOAD_THREADS;
+
+        const uint64_t chunk_size = PARALLEL_DOWNLOAD_CHUNK_SIZE;
+        uint64_t total_size = item.file_size;
+        uint64_t num_chunks = (total_size + chunk_size - 1) / chunk_size;
+
+        FS::MkDirs(item.dest_path, true);
+
+        // Resume when a previous parallel run left a valid state file and a
+        // part file holding exactly the chunks it reports. The writes are in
+        // order, so the part file always contains chunks 0..completed-1 and
+        // its size doubles as the resume check - the file is never
+        // pre-allocated to the full size up front. A temp file left behind
+        // by a single-stream run has no state to validate against and is
+        // discarded, restarting the download.
+        uint64_t start_chunk = 0;
+        bool resume = false;
+        if (FS::GetSize(state) == (int64_t)sizeof(uint64_t))
+        {
+            FILE *f = FS::OpenRead(state);
+            if (f != nullptr)
+            {
+                uint64_t completed = 0;
+                if (FS::Read(f, &completed, sizeof(completed)) == (int)sizeof(completed) &&
+                    completed <= num_chunks &&
+                    FS::GetSize(part) == (int64_t)MIN(completed * chunk_size, total_size))
+                {
+                    resume = true;
+                    start_chunk = completed;
+                }
+                FS::Close(f);
+            }
+        }
+
+        FILE *part_file = nullptr;
+        if (resume)
+        {
+            part_file = FS::OpenRW(part);
+            if (part_file == nullptr)
+            {
+                // A leftover file that cannot even be opened is discarded
+                // and the download starts over.
+                FS::Rm(state);
+                FS::Rm(part);
+                resume = false;
+            }
+        }
+
+        if (!resume)
+        {
+            FS::Rm(state);
+            FS::Rm(part);
+
+            // No pre-allocation pass: the part file starts empty and grows
+            // chunk by chunk as the workers write to it, in order.
+            part_file = FS::Create(part);
+            if (part_file == nullptr)
+            {
+                snprintf(parallel_error, sizeof(parallel_error), "cannot create part file: %s", strerror(errno));
+                return 0;
+            }
+
+            // Write the zeroed state file.
+            FILE *f = FS::Create(state);
+            if (f != nullptr)
+            {
+                uint64_t zero = 0;
+                FS::Write(f, &zero, sizeof(zero));
+                fflush(f);
+                FS::Close(f);
+            }
+        }
+
+        FILE *state_file = FS::OpenRW(state);
+
+        uint64_t already = MIN(start_chunk * chunk_size, total_size);
+        item.bytes_transfered = already;
+
+        parallel_next_chunk = start_chunk;
+        parallel_next_write = start_chunk;
+        parallel_abort = false;
+
+        ParallelJob job;
+        job.host_info = item.host_info;
+        job.src = item.src_path.c_str();
+        job.total_size = total_size;
+        job.num_chunks = num_chunks;
+        job.error[0] = '\0';
+        job.file = part_file;
+        job.state_file = state_file;
+        job.progress = 0;
+
+        ParallelSlot slots[MAX_PARALLEL_DOWNLOAD_THREADS];
+        for (int i = 0; i < MAX_PARALLEL_DOWNLOAD_THREADS; i++)
+            slots[(size_t)i].job = &job;
+
+        // Round-robin slot recycling: 0 = free, 1 = running, 2 = unusable
+        // (create failed, never retried). As soon as a worker marks its
+        // slot done it is reaped and offered to the next spawn, so the
+        // number of active workers stays at num_threads while chunks remain.
+        pthread_t thread_ids[MAX_PARALLEL_DOWNLOAD_THREADS];
+        unsigned char slot_state[MAX_PARALLEL_DOWNLOAD_THREADS] = {0};
+        uint64_t next_slot = 0;
+        int live = 0;
+
+        while (true)
+        {
+            while (live < num_threads && parallel_next_chunk.load() < job.num_chunks &&
+                   !parallel_abort && !stop_download && !in_rest_mode)
+            {
+                int slot = -1;
+                for (int k = 0; k < num_threads; k++)
+                {
+                    int cand = (int)((next_slot + (uint64_t)k) % (uint64_t)num_threads);
+                    if (slot_state[(size_t)cand] == 0)
+                    {
+                        slot = cand;
+                        next_slot = (uint64_t)cand + 1;
+                        break;
+                    }
+                }
+                if (slot < 0)
+                    break;
+
+                slots[(size_t)slot].done.store(false);
+                if (pthread_create(&thread_ids[(size_t)slot], NULL, ParallelChunkThread, &slots[(size_t)slot]) != 0)
+                {
+                    slot_state[(size_t)slot] = 2;
+                    continue;
+                }
+                slot_state[(size_t)slot] = 1;
+                live++;
+            }
+
+            if (live == 0)
+                break;
+
+            // Publish the progress for the web UI while the workers run.
+            {
+                std::lock_guard<std::mutex> lock(job.state_mutex);
+                item.bytes_transfered = MIN(already + job.progress, total_size);
+            }
+
+            // Reap the workers that finished so their slots can be reused.
+            for (int k = 0; k < num_threads; k++)
+            {
+                if (slot_state[(size_t)k] == 1 && slots[(size_t)k].done.load())
+                {
+                    pthread_join(thread_ids[(size_t)k], NULL);
+                    slot_state[(size_t)k] = 0;
+                    live--;
+                }
+            }
+
+            usleep(5 * 1000); // 5 ms
+        }
+
+        FS::Close(part_file);
+        if (state_file != nullptr)
+            FS::Close(state_file);
+
+        bool all_done = (parallel_next_write.load() == num_chunks) && !stop_download && !in_rest_mode;
+
+        if (all_done)
+        {
+            int ret = FS::Move(part, item.dest_path) ? 1 : 0;
+            if (ret)
+                FS::Rm(state);
+            item.bytes_transfered = total_size;
+            return ret;
+        }
+
+        // Keep the part file and state file so the next run can resume from
+        // the first chunk that is missing.
+        {
+            std::lock_guard<std::mutex> lock(job.state_mutex);
+            item.bytes_transfered = MIN(already + job.progress, total_size);
+            if (job.error[0] != '\0')
+                snprintf(parallel_error, sizeof(parallel_error), "%s", job.error);
+        }
+        return 0;
+    }
+
+    // Runs the parallel chunked download with thread cancellation deferred:
+    // the worker threads reference this call's stack until they observe the
+    // stop flags, so a shutdown cancel must not tear it down underneath
+    // them. The run winds down on its own once stop_download is set.
+    static int RunParallelDownload(BgDownloadData &item, const char *temp_file)
+    {
+        int old_cancel_state;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+        int ret = DownloadFileParallel(item, temp_file);
+        pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &old_cancel_state);
+        return ret;
+    }
+
     void *DownloadFilesThread(void *argp)
     {
         char temp_file[2049];
@@ -438,23 +905,32 @@ namespace HttpServer
             {
                 if (bg_download_list[i].state == STATE_PENDING)
                 {
-                    // The pool hands a client out exclusively, so the download
-                    // owns its connection for the whole file and returns it to
-                    // the pool when it is done.
-                    RemoteClient *tmp_client = AcquireRemoteClient(bg_download_list[i].host_info, true);
-                    if (tmp_client == nullptr)
-                    {
-                        continue;;
-                    }
+                    // With parallel downloads enabled and a known file size,
+                    // the chunked downloader fetches the file over several
+                    // pooled connections. Otherwise the pool hands a client
+                    // out exclusively, so the download owns its connection
+                    // for the whole file and returns it to the pool when it
+                    // is done.
+                    bool used_parallel = (parallel_download_threads > 1 && bg_download_list[i].file_size > 0);
+                    RemoteClient *tmp_client = nullptr;
 
-                    g_bytes_transfered = &(bg_download_list[i].bytes_transfered);
-                    if (bg_download_list[i].host_info.type == CLIENT_TYPE_FTP)
+                    if (!used_parallel)
                     {
+                        tmp_client = AcquireRemoteClient(bg_download_list[i].host_info, true);
+                        if (tmp_client == nullptr)
+                        {
+                            continue;;
+                        }
 
-                        FtpClient *ftpclient = (FtpClient*)tmp_client;
-                        g_dl_offset = 0;
-                        ftpclient->SetCallbackBytes(1);
-                        ftpclient->SetCallbackXferFunction(DownloadFtpCallback);
+                        g_bytes_transfered = &(bg_download_list[i].bytes_transfered);
+                        if (bg_download_list[i].host_info.type == CLIENT_TYPE_FTP)
+                        {
+
+                            FtpClient *ftpclient = (FtpClient*)tmp_client;
+                            g_dl_offset = 0;
+                            ftpclient->SetCallbackBytes(1);
+                            ftpclient->SetCallbackXferFunction(DownloadFtpCallback);
+                        }
                     }
 
                     bg_download_list[i].state = STATE_DOWNLOADING;
@@ -463,48 +939,73 @@ namespace HttpServer
                     snprintf(temp_file, sizeof(temp_file), "%s.tmp", bg_download_list[i].dest_path.c_str());
                     Util::Notify("Started download %s", bg_download_list[i].dest_path.c_str());
 
-                    ret = tmp_client->Get(temp_file, bg_download_list[i].src_path);
+                    if (used_parallel)
+                    {
+                        ret = RunParallelDownload(bg_download_list[i], temp_file);
+                    }
+                    else
+                    {
+                        ret = tmp_client->Get(temp_file, bg_download_list[i].src_path);
+                    }
 
                     if (ret == 0)
                     {
-                        if (!in_rest_mode)
+                        // A shutdown is not a failure: keep the item in a
+                        // resumable state so the next start continues where
+                        // this one stopped, like the rest-mode pause above.
+                        if (!in_rest_mode && !stop_download)
                         {
                             bg_download_list[i].state = STATE_FAILED;
-                            Util::Notify("Failed to download %s", bg_download_list[i].dest_path.c_str());
+                            if (used_parallel && parallel_error[0] != '\0')
+                                Util::Notify("Failed to download %s - %s", bg_download_list[i].dest_path.c_str(), parallel_error);
+                            else
+                                Util::Notify("Failed to download %s", bg_download_list[i].dest_path.c_str());
                         }
-                        ReleaseRemoteClient(tmp_client, false);
+                        if (tmp_client != nullptr)
+                            ReleaseRemoteClient(tmp_client, false);
                         sleep(5);
                         break;
                     }
                     else
                     {
-                        FS::Rename(temp_file, bg_download_list[i].dest_path);
+                        // The parallel downloader has already moved the
+                        // part file into place; the single-stream download
+                        // leaves it for the rename here.
+                        if (!used_parallel)
+                            FS::Rename(temp_file, bg_download_list[i].dest_path);
                         Util::Notify("Completed download %s", bg_download_list[i].dest_path.c_str());
                         bg_download_list[i].state = STATE_SUCCESS;
                     }
                     CONFIG::SaveBgDownloadData();
 
-                    ReleaseRemoteClient(tmp_client, true);
+                    if (tmp_client != nullptr)
+                        ReleaseRemoteClient(tmp_client, true);
                 }
                 else if (bg_download_list[i].state == STATE_DOWNLOADING || (bg_download_list[i].state == STATE_FAILED && bg_download_list[i].failed_attempts < 5))
                 {
                     // Resume interrupted download
-                    // The pool hands a client out exclusively, so the download
-                    // owns its connection for the whole file and returns it to
-                    // the pool when it is done.
-                    RemoteClient *tmp_client = AcquireRemoteClient(bg_download_list[i].host_info, true);
-                    if (tmp_client == nullptr)
-                    {
-                        continue;
-                    }
+                    bool used_parallel = (parallel_download_threads > 1 && bg_download_list[i].file_size > 0);
+                    RemoteClient *tmp_client = nullptr;
 
-                    g_bytes_transfered = &(bg_download_list[i].bytes_transfered);
-                    if (bg_download_list[i].host_info.type == CLIENT_TYPE_FTP)
+                    if (!used_parallel)
                     {
+                        // The pool hands a client out exclusively, so the download
+                        // owns its connection for the whole file and returns it to
+                        // the pool when it is done.
+                        tmp_client = AcquireRemoteClient(bg_download_list[i].host_info, true);
+                        if (tmp_client == nullptr)
+                        {
+                            continue;
+                        }
 
-                        FtpClient *ftpclient = (FtpClient*)tmp_client;
-                        ftpclient->SetCallbackBytes(1);
-                        ftpclient->SetCallbackXferFunction(DownloadFtpCallback);
+                        g_bytes_transfered = &(bg_download_list[i].bytes_transfered);
+                        if (bg_download_list[i].host_info.type == CLIENT_TYPE_FTP)
+                        {
+
+                            FtpClient *ftpclient = (FtpClient*)tmp_client;
+                            ftpclient->SetCallbackBytes(1);
+                            ftpclient->SetCallbackXferFunction(DownloadFtpCallback);
+                        }
                     }
 
                     bg_download_list[i].state = STATE_RESUMED;
@@ -512,7 +1013,14 @@ namespace HttpServer
                     snprintf(temp_file, sizeof(temp_file), "%s.tmp", bg_download_list[i].dest_path.c_str());
                     // Check if temp file still exists, if exists then resume download
                     Util::Notify("Resuming download %s", bg_download_list[i].dest_path.c_str());
-                    if (FS::FileExists(temp_file))
+
+                    if (used_parallel)
+                    {
+                        // The parallel downloader resumes from its state
+                        // sidecar and reports progress through it.
+                        ret = RunParallelDownload(bg_download_list[i], temp_file);
+                    }
+                    else if (FS::FileExists(temp_file))
                     {
                         tmp_file_size = FS::GetSize(temp_file);
                         g_dl_offset = tmp_file_size;
@@ -526,29 +1034,38 @@ namespace HttpServer
 
                     if (ret == 0)
                     {
-                        if (!in_rest_mode)
+                        // A shutdown is not a failure: keep the item in a
+                        // resumable state so the next start continues where
+                        // this one stopped, without burning an attempt.
+                        if (!in_rest_mode && !stop_download)
                         {
                             bg_download_list[i].state = STATE_FAILED;
                             bg_download_list[i].failed_attempts++;
-                            Util::Notify("Failed to download %s. Attempt %d", bg_download_list[i].dest_path.c_str(), bg_download_list[i].failed_attempts);
+                            if (used_parallel && parallel_error[0] != '\0')
+                                Util::Notify("Failed to download %s. Attempt %d - %s", bg_download_list[i].dest_path.c_str(), bg_download_list[i].failed_attempts, parallel_error);
+                            else
+                                Util::Notify("Failed to download %s. Attempt %d", bg_download_list[i].dest_path.c_str(), bg_download_list[i].failed_attempts);
                             if (bg_download_list[i].failed_attempts >= 5)
                             {
                                 CONFIG::SaveBgDownloadData();
                             }
                         }
-                        ReleaseRemoteClient(tmp_client, false);
+                        if (tmp_client != nullptr)
+                            ReleaseRemoteClient(tmp_client, false);
                         sleep(bg_download_list[i].failed_attempts * 5);
                         break;
                     }
                     else
                     {
-                        FS::Rename(temp_file, bg_download_list[i].dest_path);
+                        if (!used_parallel)
+                            FS::Rename(temp_file, bg_download_list[i].dest_path);
                         Util::Notify("Completed download %s", bg_download_list[i].dest_path.c_str());
                         bg_download_list[i].state = STATE_SUCCESS;
                     }
                     CONFIG::SaveBgDownloadData();
 
-                    ReleaseRemoteClient(tmp_client, true);
+                    if (tmp_client != nullptr)
+                        ReleaseRemoteClient(tmp_client, true);
                 }
             }
 

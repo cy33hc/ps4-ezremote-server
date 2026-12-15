@@ -62,7 +62,7 @@ int BaseClient::Connect(const std::string &url, const std::string &username, con
     client->set_keep_alive(true);
     client->set_follow_location(true);
     client->set_connection_timeout(30);
-    client->set_read_timeout(30);
+    client->set_read_timeout(5);
     client->enable_server_certificate_verification(false);
     this->connected = true;
 

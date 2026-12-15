@@ -31,10 +31,15 @@
 
 #define CONFIG_GLOBAL "Global"
 #define CONFIG_HEADLESS_MODE "headless_mode"
+#define CONFIG_PARALLEL_DOWNLOAD_THREADS "parallel_download_threads"
+
+#define DEFAULT_PARALLEL_DOWNLOAD_THREADS 2
+#define MAX_PARALLEL_DOWNLOAD_THREADS 7
 
 #define MAX_PKG_HISTORY_RETENTION 1209600000000L
 
 extern bool headless_mode;
+extern int parallel_download_threads;
 
 enum DownloadState { STATE_PENDING, STATE_DOWNLOADING, STATE_RESUMED, STATE_FAILED, STATE_SUCCESS };
 

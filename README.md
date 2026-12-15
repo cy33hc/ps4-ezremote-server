@@ -21,6 +21,7 @@ Use ezRemote client to connect to remote server and select pkg to install. You c
   - You can enable/disable background download in the Global settings
   - You can set the minimum file size where background download will use. Default is 1GB
   - In Global Settings, you can show the background download progress of all requested downloads
+  - Background downloads are parallel: `parallel_download_threads` under `[Global]` in config.ini (default 2, max 7) splits files into 1 MB chunks fetched over several connections. Interrupted downloads resume from the `<file>.tmp` part file and its `.tmp.state` sidecar
   - Does not support rest mode. Background downloads will stop in rest mode, but will be resumed when ezRemote Server is restarted.
   - If PS5 is restarted, background downloads will resume when ezRemote Server is restarted.
   - Updated the Web UI, so you can download files of File shares like mediafire, google shared link, pixeldrain, real-debrid and all-debrid or any direct links

@@ -36,6 +36,7 @@ unsigned char cipher_iv[16] = {'Y', 'p', '3', 's', '6', 'v', '9', 'y', '$', 'B',
 std::shared_mutex pkg_mutex_;
 std::shared_mutex download_mutex_;
 bool headless_mode = false;
+int parallel_download_threads;
 uint64_t *g_bytes_transfered;
 
 namespace CONFIG
@@ -76,6 +77,11 @@ namespace CONFIG
         OpenIniFile(CONFIG_INI_FILE);
         ezremote_client_port = ReadInt(CONFIG_HTTP_SERVER, CONFIG_EZREMOTE_CLIENT_PORT, 9090);
         headless_mode = ReadBool(CONFIG_GLOBAL, CONFIG_HEADLESS_MODE, false);
+        parallel_download_threads = ReadInt(CONFIG_GLOBAL, CONFIG_PARALLEL_DOWNLOAD_THREADS, DEFAULT_PARALLEL_DOWNLOAD_THREADS);
+        if (parallel_download_threads < 1)
+            parallel_download_threads = DEFAULT_PARALLEL_DOWNLOAD_THREADS;
+        else if (parallel_download_threads > MAX_PARALLEL_DOWNLOAD_THREADS)
+            parallel_download_threads = MAX_PARALLEL_DOWNLOAD_THREADS;
         CloseIniFile();
     }
 
