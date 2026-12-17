@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/time.h>
 // #include <filesystem>
 
@@ -94,76 +95,76 @@ namespace FS
         int res = rename(from.c_str(), to.c_str());
     }
 
-    FILE *Create(const std::string &path)
+    int Create(const std::string &path)
     {
-        FILE *fd = fopen(path.c_str(), "wb");
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
 
         return fd;
     }
 
-    FILE *OpenRW(const std::string &path)
+    int OpenRW(const std::string &path)
     {
-        FILE *fd = fopen(path.c_str(), "w+b");
+        int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666);
         return fd;
     }
 
-    FILE *OpenRead(const std::string &path)
+    int OpenRead(const std::string &path)
     {
-        FILE *fd = fopen(path.c_str(), "rb");
+        int fd = open(path.c_str(), O_RDONLY);
         return fd;
     }
 
-    FILE *Append(const std::string &path)
+    int Append(const std::string &path)
     {
-        FILE *fd = fopen(path.c_str(), "ab");
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0666);
         return fd;
     }
 
-    int64_t Seek(FILE *f, uint64_t offset)
+    int64_t Seek(int fd, uint64_t offset)
     {
-        auto const pos = fseek(f, offset, SEEK_SET);
+        auto const pos = lseek(fd, offset, SEEK_SET);
         return pos;
     }
 
-    int Read(FILE *f, void *buffer, uint32_t size)
+    int Read(int fd, void *buffer, uint32_t size)
     {
-        const auto read = fread(buffer, 1, size, f);
-        return read;
+        const auto nread = ::read(fd, buffer, size);
+        return nread;
     }
 
-    int Write(FILE *f, const void *buffer, uint32_t size)
+    int Write(int fd, const void *buffer, uint32_t size)
     {
-        int write = fwrite(buffer, 1, size, f);
-        return write;
+        int nwritten = ::write(fd, buffer, size);
+        return nwritten;
     }
 
-    void Close(FILE *fd)
+    void Close(int fd)
     {
-        int err = fclose(fd);
+        int err = close(fd);
     }
 
     std::vector<char> Load(const std::string &path)
     {
-        FILE *fd = fopen(path.c_str(), "rb");
-        if (fd == nullptr)
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0)
             return std::vector<char>(0);
         const auto size = GetSize(path);
         std::vector<char> data(size);
 
-        const auto read = fread(data.data(), 1, data.size(), fd);
-        fclose(fd);
-        if (read < 0)
+        const auto nread = read(fd, data.data(), data.size());
+        close(fd);
+        if (nread < 0)
             return std::vector<char>(0);
 
-        data.resize(read+1);
+        data.resize(nread+1);
         data[data.size()-1]=0;
         return data;
     }
 
     bool LoadText(std::vector<std::string> *lines, const std::string &path)
     {
-        FILE *fd = fopen(path.c_str(), "rb");
-        if (fd == nullptr)
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0)
             return false;
 
         lines->clear();
@@ -173,10 +174,10 @@ namespace FS
         std::vector<char> line = std::vector<char>(0);
         do
         {
-            bytes_read = fread(buffer, sizeof(char), 1024, fd);
+            bytes_read = read(fd, buffer, 1024);
             if (bytes_read < 0)
             {
-                fclose(fd);
+                close(fd);
                 return false;
             }
 
@@ -198,7 +199,7 @@ namespace FS
         if (line.size()>0)
             lines->push_back(std::string(line.data(), line.size()));
  
-        fclose(fd);
+        close(fd);
         if (lines->size() == 0)
             lines->push_back("");
         return true;
@@ -206,8 +207,8 @@ namespace FS
 
     bool SaveText(std::vector<std::string> *lines, const std::string &path)
     {
-        FILE *fd = OpenRW(path);
-        if (fd == nullptr)
+        int fd = OpenRW(path);
+        if (fd < 0)
             return false;
 
         char nl[1] = {'\n'};
@@ -217,22 +218,22 @@ namespace FS
             Write(fd, nl, 1);
         }
 
-        fclose(fd);
+        close(fd);
 
         return true;
     }
 
     bool Save(const std::string &path, const void *data, uint32_t size)
     {
-        FILE *fd = fopen(path.c_str(), "w+b");
-        if (fd == nullptr)
+        int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0)
             return false;
 
         const char *data8 = static_cast<const char *>(data);
         while (size != 0)
         {
-            int written = fwrite(data8, 1, size, fd);
-            fclose(fd);
+            int written = write(fd, data8, size);
+            close(fd);
             if (written <= 0)
                 return false;
             data8 += written;
@@ -379,8 +380,8 @@ namespace FS
 
     int Head(const std::string &path, void *buffer, uint16_t len)
     {
-        FILE *file = OpenRead(path);
-        if (file == nullptr)
+        int file = OpenRead(path);
+        if (file < 0)
             return 0;
         int ret = Read(file, buffer, len);
         if (ret != len)
@@ -402,8 +403,8 @@ namespace FS
         if (from.compare(to) == 0)
             return true;
 
-        FILE *src = fopen(from.c_str(), "rb");
-        if (!src)
+        int src = open(from.c_str(), O_RDONLY);
+        if (src < 0)
         {
             return false;
         }
@@ -416,10 +417,10 @@ namespace FS
 
         bytes_to_download = file_stat.st_size;
 
-        FILE *dest = fopen(to.c_str(), "wb");
-        if (!dest)
+        int dest = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (dest < 0)
         {
-            fclose(src);
+            close(src);
             return false;
         }
 
@@ -433,21 +434,21 @@ namespace FS
 
         do
         {
-            bytes_read = fread(buf, sizeof(unsigned char), buf_size, src);
+            bytes_read = read(src, buf, buf_size);
             if (bytes_read < 0)
             {
                 delete[] buf;
-                fclose(src);
-                fclose(dest);
+                close(src);
+                close(dest);
                 return false;
             }
 
-            size_t bytes_written = fwrite(buf, sizeof(unsigned char), bytes_read, dest);
+            size_t bytes_written = write(dest, buf, bytes_read);
             if (bytes_written != bytes_read)
             {
                 delete[] buf;
-                fclose(src);
-                fclose(dest);
+                close(src);
+                close(dest);
                 return false;
             }
 
@@ -455,8 +456,8 @@ namespace FS
         } while (bytes_transfered < bytes_to_download);
 
         delete[] buf;
-        fclose(src);
-        fclose(dest);
+        close(src);
+        close(dest);
         return true;
     }
 

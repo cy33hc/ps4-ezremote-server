@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -795,7 +796,7 @@ int FtpClient::FtpXfer(const std::string &localfile, const std::string &path, ft
 {
 	int l, c;
 	char *dbuf;
-	FILE *local = NULL;
+	int local = -1;
 	ftphandle *nData;
 
 	if (localfile.length() != 0)
@@ -829,28 +830,34 @@ int FtpClient::FtpXfer(const std::string &localfile, const std::string &path, ft
 		if (mode == FtpClient::image)
 			ac[1] = 'b';
 
-		local = fopen(localfile.c_str(), ac);
-		if (local == NULL)
+		int oflag = O_RDONLY;
+		if (ac[0] == 'w')
+			oflag = O_WRONLY | O_CREAT | O_TRUNC;
+		else if (ac[0] == 'a')
+			oflag = O_WRONLY | O_CREAT | O_APPEND;
+
+		local = open(localfile.c_str(), oflag, 0666);
+		if (local < 0)
 		{
 			strncpy(nControl->response, strerror(errno), sizeof(nControl->response));
 			return 0;
 		}
 		if (type == FtpClient::filewriteappend)
-			fseek(local, mp_ftphandle->offset, SEEK_SET);
+			lseek(local, mp_ftphandle->offset, SEEK_SET);
 	}
-	if (local == NULL)
-		local = ((type == FtpClient::filewrite) || (type == FtpClient::filewriteappend)) ? stdin : stdout;
+	if (local < 0)
+		local = ((type == FtpClient::filewrite) || (type == FtpClient::filewriteappend)) ? STDIN_FILENO : STDOUT_FILENO;
 	if (!FtpAccess(path, type, mode, nControl, &nData))
 	{
 		if (localfile.length() != 0)
-			fclose(local);
+			close(local);
 		return 0;
 	}
 
 	dbuf = static_cast<char *>(malloc(FTP_CLIENT_BUFSIZ));
 	if ((type == FtpClient::filewrite) || (type == FtpClient::filewriteappend))
 	{
-		while ((l = fread(dbuf, 1, FTP_CLIENT_BUFSIZ, local)) > 0)
+		while ((l = read(local, dbuf, FTP_CLIENT_BUFSIZ)) > 0)
 		{
 			if ((c = FtpWrite(dbuf, l, nData)) < l)
 			{
@@ -862,16 +869,16 @@ int FtpClient::FtpXfer(const std::string &localfile, const std::string &path, ft
 	{
 		while ((l = FtpRead(dbuf, FTP_CLIENT_BUFSIZ, nData)) > 0)
 		{
-			if (fwrite(dbuf, 1, l, local) <= 0)
+			if (write(local, dbuf, l) <= 0)
 			{
 				break;
 			}
 		}
 	}
 	free(dbuf);
-	fflush(local);
+	fsync(local);
 	if (localfile.length() != 0)
-		fclose(local);
+		close(local);
 	return FtpClose(nData);
 }
 

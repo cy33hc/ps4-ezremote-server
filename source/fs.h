@@ -32,22 +32,22 @@ namespace FS
     bool Move(const std::string &from, const std::string &to);
 
     // creates file (if it exists, truncates size to 0)
-    FILE *Create(const std::string &path);
+    int Create(const std::string &path);
 
     // open existing file in read/write, fails if file does not exist
-    FILE *OpenRW(const std::string &path);
+    int OpenRW(const std::string &path);
 
     // open existing file in read/write, fails if file does not exist
-    FILE *OpenRead(const std::string &path);
+    int OpenRead(const std::string &path);
 
     // open file for writing, next write will append data to end of it
-    FILE *Append(const std::string &path);
+    int Append(const std::string &path);
 
-    void Close(FILE *f);
+    void Close(int fd);
 
-    int64_t Seek(FILE *f, uint64_t offset);
-    int Read(FILE *f, void *buffer, uint32_t size);
-    int Write(FILE *f, const void *buffer, uint32_t size);
+    int64_t Seek(int fd, uint64_t offset);
+    int Read(int fd, void *buffer, uint32_t size);
+    int Write(int fd, const void *buffer, uint32_t size);
 
     std::vector<char> Load(const std::string &path);
     bool LoadText(std::vector<std::string> *lines, const std::string &path);
