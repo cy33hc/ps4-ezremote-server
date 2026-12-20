@@ -57,6 +57,7 @@ int BaseClient::Connect(const std::string &url, const std::string &username, con
     }
 
     client = new httplib::Client(this->host_url);
+    client->set_read_buffer_size(read_buffer_size);
     if (username.length() > 0)
         client->set_basic_auth(username, password);
     client->set_keep_alive(true);
@@ -80,6 +81,7 @@ int BaseClient::Connect(const std::string &url, const std::string &access_token)
         this->base_path = url.substr(root_pos);
     }
     client = new httplib::Client(this->host_url);
+    client->set_read_buffer_size(read_buffer_size);
     if (access_token.length() > 0)
         client->set_bearer_token_auth(access_token);
     client->set_keep_alive(true);
@@ -150,6 +152,18 @@ int BaseClient::GetRange(const std::string &path, DataSink &sink, uint64_t size,
                                    return ok;
                                }))
     {
+        // A 200 response means the server ignored the Range header and sent
+        // the body from the beginning of the file: those bytes are not the
+        // requested range, and the parallel downloader would land them at the
+        // wrong offsets. offset 0 is the exception - there the whole file is
+        // the requested range (the background-install probe relies on it).
+        if (res->status != 206 && !(res->status == 200 && offset == 0))
+        {
+            snprintf(this->response, sizeof(this->response),
+                     "Unexpected HTTP status %d for range request", (int)res->status);
+            return 0;
+        }
+
         return bytes_read == size;
     }
     else
@@ -210,6 +224,13 @@ void BaseClient::SetClientPathEncoding(bool enabled)
     {
         this->client->set_url_encode(enabled);
     }
+}
+
+void BaseClient::SetReadBufferSize(uint32_t size)
+{
+    read_buffer_size = size;
+    if (client != nullptr)
+        client->set_read_buffer_size(size);
 }
 
 uint32_t BaseClient::GetMaxIdleTimeout() const

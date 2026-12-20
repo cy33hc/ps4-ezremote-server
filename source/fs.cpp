@@ -108,6 +108,14 @@ namespace FS
         return fd;
     }
 
+    int OpenUpdate(const std::string &path)
+    {
+        // No O_TRUNC: the caller keeps the existing content and grows or
+        // rewrites it in place.
+        int fd = open(path.c_str(), O_RDWR, 0666);
+        return fd;
+    }
+
     int OpenRead(const std::string &path)
     {
         int fd = open(path.c_str(), O_RDONLY);
@@ -128,14 +136,56 @@ namespace FS
 
     int Read(int fd, void *buffer, uint32_t size)
     {
-        const auto nread = ::read(fd, buffer, size);
-        return nread;
+        // Loop so callers see the full count unless the file really ends:
+        // the parallel download writer treats a short write/read as an error.
+        size_t total = 0;
+        size_t remaining = size;
+        char *buf = static_cast<char *>(buffer);
+        while (total < remaining)
+        {
+            ssize_t n = ::read(fd, buf + total, remaining - total);
+            if (n > 0)
+            {
+                total += n;
+                continue;
+            }
+            if (n == 0)
+                break;
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        return (int)total;
     }
 
     int Write(int fd, const void *buffer, uint32_t size)
     {
-        int nwritten = ::write(fd, buffer, size);
-        return nwritten;
+        size_t total = 0;
+        size_t remaining = size;
+        const char *buf = static_cast<const char *>(buffer);
+        while (total < remaining)
+        {
+            ssize_t n = ::write(fd, buf + total, remaining - total);
+            if (n > 0)
+            {
+                total += n;
+                continue;
+            }
+            if (n == 0)
+                break;
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        return (int)total;
+    }
+
+    int SetSize(const std::string &path, uint64_t size)
+    {
+        // POSIX truncate(): growing zero-fills the new tail, shrinking drops
+        // it. The parallel downloader only ever calls this to grow the .part
+        // file up to a partition's start offset.
+        return truncate(path.c_str(), (off_t)size);
     }
 
     void Close(int fd)

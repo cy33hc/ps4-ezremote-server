@@ -1306,6 +1306,8 @@ public:
 
   void set_logger(Logger logger);
 
+  void set_read_buffer_size(size_t size);
+
 protected:
   struct Socket {
     socket_t sock = INVALID_SOCKET;
@@ -1372,6 +1374,7 @@ protected:
   time_t read_timeout_usec_ = CPPHTTPLIB_READ_TIMEOUT_USECOND;
   time_t write_timeout_sec_ = CPPHTTPLIB_WRITE_TIMEOUT_SECOND;
   time_t write_timeout_usec_ = CPPHTTPLIB_WRITE_TIMEOUT_USECOND;
+  size_t read_buffer_size_ = CPPHTTPLIB_RECV_BUFSIZ;
 
   std::string basic_auth_username_;
   std::string basic_auth_password_;
@@ -1681,6 +1684,8 @@ public:
 #endif
 
   void set_logger(Logger logger);
+
+  void set_read_buffer_size(size_t size);
 
   // SSL
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT

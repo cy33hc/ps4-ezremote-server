@@ -1,6 +1,15 @@
 #include <stdint.h>
 #include <string.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <string>
 #include <json-c/json.h>
 #include "http/httplib.h"
@@ -19,11 +28,18 @@
 #include "fs.h"
 #include "json_object_ref.h"
 #include "util.h"
+#include "dbglogger.h"
 
 #define SUCCESS_MSG "{ \"result\": { \"success\": true, \"error\": null } }"
 #define FAILURE_MSG "{ \"result\": { \"success\": false, \"error\": \"%s\" } }"
 #define SUCCESS_MSG_LEN 48
 #define MAX_PKG_REQUEST_SIZE 16777216ul
+// Read buffer sizes handed to pooled clients through SetReadBufferSize.
+// Background downloads run several workers at once, so each keeps its
+// per-connection read buffer small; the package install streams a single
+// file to the installer and benefits from larger reads.
+#define DOWNLOAD_READ_BUFFER_SIZE (64 * 1024)
+#define PKG_INSTALL_READ_BUFFER_SIZE (512 * 1024)
 #define MIN(a,b) (((a)<(b))?(a):(b))
 
 // Structure required by sceSystemServiceLaunchApp
@@ -51,6 +67,7 @@ using namespace httplib;
 Server *svr;
 int http_server_port = 6701;
 static pthread_t bg_download_thread;
+static bool bg_download_thread_started = false;
 static uint64_t g_dl_offset;
 static bool stop_download = false;
 static bool stop_server = false;
@@ -216,11 +233,15 @@ namespace HttpServer
         if (host_info.type == CLIENT_TYPE_GOOGLE)
         {
             GDriveClient *gclient = (GDriveClient*) client;
-            gclient->Connect(host_info.url, host_info.username, host_info.password, host_info.refresh_token);
+            dbglogger_log("ezremote: pool connect type=%d url=%s", host_info.type, host_info.url.c_str());
+            int rc = gclient->Connect(host_info.url, host_info.username, host_info.password, host_info.refresh_token);
+            dbglogger_log("ezremote: pool connect rc=%d connected=%d", rc, (int)client->IsConnected());
         }
         else
         {
-            client->Connect(host_info.url, host_info.username, host_info.password);
+            dbglogger_log("ezremote: pool connect type=%d url=%s", host_info.type, host_info.url.c_str());
+            int rc = client->Connect(host_info.url, host_info.username, host_info.password);
+            dbglogger_log("ezremote: pool connect rc=%d connected=%d", rc, (int)client->IsConnected());
         }
 
         if (host_info.type == CLIENT_TYPE_HTTP_SERVER &&
@@ -379,6 +400,1116 @@ namespace HttpServer
         ReleasePooledClient(tmp_client, success);
     }
 
+    // -----------------------------------------------------------------------
+    // Parallel partitioned background downloads, ported from the client's
+    // actions.cpp pipeline.
+    //
+    // The file is split into N = EZ_SERVER_PARALLEL_DOWNLOAD_THREADS static
+    // partitions of ceil(total/N) bytes. One worker thread per partition
+    // streams its range through its own pooled connection; a staging buffer
+    // publishes each finished piece to a capped FIFO queue; one writer
+    // thread lands the pieces at their absolute offsets and keeps the resume
+    // sidecar up to date.
+    //
+    // A monotonic coordinator owns the part file's allocated size: worker i
+    // grows the file up to its start offset (zero-filled) before opening its
+    // request, the writer bumps the same counter under the same lock after
+    // each piece, and the file is never shrunk - so no connection can idle
+    // during zero-fill and no extension can cut off bytes another thread
+    // already landed.
+    //
+    // The part file and its ".state" sidecar survive failures, rest mode and
+    // shutdowns, so the next run resumes per partition.
+    // -----------------------------------------------------------------------
+
+    // The server payload heap is small: a 1 MB queue-piece malloc fails once
+    // two workers hold their 1 MB staging buffers (plus their client read
+    // buffers), so the pipeline chunks stay small and each worker may queue
+    // only one piece. Peak pipeline memory is then two chunks per worker
+    // (one staging buffer, one queued piece) instead of three 1 MB chunks.
+    #define PARALLEL_DOWNLOAD_CHUNK_SIZE (128 * 1024)
+    #define PARALLEL_DOWNLOAD_QUEUE_CHUNKS_PER_THREAD 1
+
+    // Resume sidecar format. The version, partition count and file size must all
+    // match the current configuration, otherwise the sidecar - and the part file -
+    // is discarded and the download starts over.
+    #define PARALLEL_STATE_MAGIC 0x455A5044u // "EZPD"
+    #define PARALLEL_STATE_VERSION 1u
+
+    // Hard cap on parallel workers: the PS4 server heap is very small, so
+    // whatever the client requests (or the fallback below) is clamped to 3.
+    #define MAX_PARALLEL_DOWNLOAD_THREADS 3
+    #define EZ_SERVER_PARALLEL_DOWNLOAD_THREADS 3
+    #define EZ_SERVER_PARALLEL_DOWNLOAD_RETRIES 3
+
+    struct ParallelJob
+    {
+        const char *src;
+        std::string part_path; // target of the staggered pre-allocation
+        uint64_t total_size;
+        uint64_t num_parts;
+        uint64_t part_size;    // partition width; the last one may be smaller
+        uint64_t total_landed; // bytes written to the part file so far
+        uint64_t landed[MAX_PARALLEL_DOWNLOAD_THREADS]; // bytes landed per partition
+        char error[256];  // first failure reason, for the status message
+        int part_fd;       // shared part-file descriptor
+        int state_fd;      // shared progress sidecar descriptor, -1 when absent
+        int retries;       // extra attempts after the first, per worker
+        HostInfo host_info; // workers acquire their own pooled client from this
+        BgDownloadData *item; // progress target; deque references stay valid
+                              // while the download thread runs the pipeline
+    };
+
+    // One worker per partition. resume_at is the first byte still missing in
+    // the partition (start + the landed prefix from the state sidecar).
+    struct ParallelPartArg
+    {
+        ParallelJob *job;
+        int index;
+        uint64_t start;
+        uint64_t end;
+        uint64_t resume_at;
+    };
+
+    struct ParallelPendingChunk
+    {
+        uint64_t part;   // partition the piece belongs to
+        uint64_t offset; // absolute file offset of the piece
+        uint64_t size;
+        char *data; // malloc'd piece buffer owned by the queue
+        ParallelPendingChunk *next;
+    };
+
+    // Resume sidecar: the landed prefix of every partition.
+    struct ParallelState
+    {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t num_parts;
+        uint32_t reserved;
+        uint64_t total_size; // the file this sidecar describes
+        uint64_t landed[MAX_PARALLEL_DOWNLOAD_THREADS];
+    };
+
+    // Per-worker streaming context handed to the range sink.
+    struct ParallelStreamCtx
+    {
+        ParallelJob *job;
+        int part;
+        uint64_t start;        // file offset the current attempt streams from
+        uint64_t published;    // bytes of this attempt already queued for writing
+        char *staging;         // PARALLEL_DOWNLOAD_CHUNK_SIZE buffer; null
+                               // while a full chunk is owned by the queue
+        uint64_t staging_fill;
+        bool aborted;          // the consumer asked to stop (cancel or abort)
+    };
+
+    static std::mutex parallel_mutex;
+    static char parallel_error[256];
+    static std::mutex parallel_queue_mutex;
+    static std::condition_variable parallel_queue_cv;
+    static ParallelPendingChunk *parallel_queue_head = nullptr;
+    static ParallelPendingChunk *parallel_queue_tail = nullptr;
+    static uint64_t parallel_queue_count = 0;
+    static uint64_t parallel_queue_cap = 0;
+    static std::atomic<bool> parallel_abort{false};
+
+    // Staggered pre-allocation coordinator. The part file is only ever grown
+    // (zero-filled up to a partition's start offset), never shrunk, and the
+    // writer keeps allocated in step with its writes under the same lock, so
+    // a late extension can never cut off bytes another thread already wrote.
+    static std::mutex parallel_alloc_mutex;
+    static uint64_t parallel_allocated = 0;
+
+    // Workers that have not finished yet. The writer exits when the queue is
+    // empty and no worker is left to feed it, even if the file is incomplete.
+    static std::atomic<int> parallel_workers_remaining{0};
+
+    // Workers that managed to reach the source at all. When none did, the
+    // caller leaves the item untouched for the next pass instead of counting
+    // an attempt - the old single-stream path did the same on acquire failure.
+    static std::atomic<int> parallel_workers_acquired{0};
+
+    // The partitioned pipeline (queue, abort flag, allocator) is one global
+    // instance, so this lock is held for the whole run of a parallel
+    // download. The download thread is the only caller today, but the lock
+    // keeps that true by construction.
+    static std::mutex parallel_job_mutex;
+
+    // True when the job should stop: process shutdown or rest mode. Worker
+    // threads poll this instead of owning an activity like the client does.
+    static bool ParallelStopped()
+    {
+        return stop_download || in_rest_mode;
+    }
+
+    static void ParallelJobError(ParallelJob *job, const char *fmt, ...)
+    {
+        std::lock_guard<std::mutex> lk(parallel_mutex);
+        if (job->error[0] == '\0')
+        {
+            va_list args;
+            va_start(args, fmt);
+            vsnprintf(job->error, sizeof(job->error), fmt, args);
+            va_end(args);
+        }
+    }
+
+    // Stops the pipeline and wakes every thread waiting on the queue.
+    static void ParallelStop()
+    {
+        parallel_abort = true;
+        parallel_queue_mutex.lock();
+        parallel_queue_cv.notify_all();
+        parallel_queue_mutex.unlock();
+    }
+
+    // Feeds the deque item with the aggregate landed count, so
+    // /get_download_state shows one progress bar for the whole file instead
+    // of per-worker counts. Same unlocked uint64 pattern the single-stream
+    // path already uses for bytes_transfered.
+    static void ParallelReportProgress(ParallelJob *job)
+    {
+        if (job->item != nullptr)
+            job->item->bytes_transfered = job->total_landed;
+    }
+
+    // Coordinator: extends the part file so that target is inside it. It only
+    // ever grows the file (never shrinks it) and is serialized with the
+    // writer's piece writes under the same lock, so parallel_allocated always
+    // equals the true file size. truncate() zero-fills the new tail, which is
+    // what keeps the not-yet-landed regions free of garbage on any filesystem.
+    static bool ParallelEnsureAllocated(ParallelJob *job, uint64_t target)
+    {
+        std::lock_guard<std::mutex> lk(parallel_alloc_mutex);
+        if (target <= parallel_allocated)
+            return true;
+
+        if (FS::SetSize(job->part_path, target) != 0)
+        {
+            dbglogger_log("ezremote: prealloc FAILED %s target=%llu errno=%d",
+                          job->part_path.c_str(), (unsigned long long)target, errno);
+            return false;
+        }
+
+        parallel_allocated = target;
+        return true;
+    }
+
+    // Publishes one piece to the FIFO write queue, blocking while the queue
+    // is at capacity so download memory stays bounded. Pieces do not have to
+    // be published in order: the writer lands each piece at its absolute
+    // offset. Takes ownership of data (the worker's staging buffer) and frees
+    // it when the piece is not queued; the writer frees it once landed.
+    // Returns false when the piece was not queued (the job is stopping, or
+    // memory ran out); the caller then stops the transfer.
+    static bool ParallelPublish(ParallelJob *job, uint64_t part, uint64_t offset,
+                                char *data, uint64_t size)
+    {
+        // Allocate outside the queue lock so an out-of-memory stop does not
+        // re-enter the queue mutex through ParallelStop().
+        ParallelPendingChunk *node = (ParallelPendingChunk *)malloc(sizeof(ParallelPendingChunk));
+        if (node == nullptr)
+        {
+            dbglogger_log("ezremote: queue piece malloc FAILED size=%llu data=%p",
+                          (unsigned long long)size, (void *)data);
+            free(data);
+            ParallelJobError(job, "worker out of memory (queue piece)");
+            ParallelStop();
+            return false;
+        }
+
+        {
+            std::unique_lock<std::mutex> lk(parallel_queue_mutex);
+            while (parallel_queue_count >= parallel_queue_cap && !parallel_abort && !ParallelStopped())
+                parallel_queue_cv.wait_for(lk, std::chrono::milliseconds(250));
+
+            if (parallel_abort || ParallelStopped())
+            {
+                // Job stopping: the piece was never queued, so drop it here.
+                free(data);
+                free(node);
+                return false;
+            }
+
+            node->part = part;
+            node->offset = offset;
+            node->size = size;
+            node->data = data;
+            node->next = nullptr;
+            if (parallel_queue_tail != nullptr)
+                parallel_queue_tail->next = node;
+            else
+                parallel_queue_head = node;
+            parallel_queue_tail = node;
+            parallel_queue_count++;
+            parallel_queue_cv.notify_all();
+        }
+        return true;
+    }
+
+    // Range sink: stages received bytes and publishes each finished
+    // PARALLEL_DOWNLOAD_CHUNK_SIZE piece. Blocking here while the queue is
+    // full is the backpressure - the transfer stalls reading the socket,
+    // which throttles the connection instead of buffering in memory. Every
+    // server client honors a false return and aborts the transfer, which is
+    // how a stop propagates into the in-flight request.
+    static bool ParallelSinkWrite(void *ctxp, const char *data, size_t len)
+    {
+        ParallelStreamCtx *ctx = (ParallelStreamCtx *)ctxp;
+        const char *src = data;
+        uint64_t remaining = len;
+
+        if (parallel_abort || ParallelStopped())
+        {
+            ctx->aborted = true;
+            return false;
+        }
+
+        while (remaining > 0)
+        {
+            if (ctx->staging == nullptr)
+            {
+                ctx->staging = (char *)malloc(PARALLEL_DOWNLOAD_CHUNK_SIZE);
+                if (ctx->staging == nullptr)
+                {
+                    dbglogger_log("ezremote: worker %d staging malloc FAILED (%d bytes)",
+                                  ctx->part, PARALLEL_DOWNLOAD_CHUNK_SIZE);
+                    ParallelJobError(ctx->job, "worker %d out of memory (staging)", ctx->part);
+                    ParallelStop();
+                    ctx->aborted = true;
+                    return false;
+                }
+                ctx->staging_fill = 0;
+            }
+
+            uint64_t take = MIN((uint64_t)PARALLEL_DOWNLOAD_CHUNK_SIZE - ctx->staging_fill, remaining);
+            memcpy(ctx->staging + ctx->staging_fill, src, (size_t)take);
+            ctx->staging_fill += take;
+            src += take;
+            remaining -= take;
+
+            if (ctx->staging_fill == PARALLEL_DOWNLOAD_CHUNK_SIZE)
+            {
+                // Hand the full staging buffer to the queue and let the writer
+                // own it from here; the next bytes allocate a fresh one.
+                char *full = ctx->staging;
+                ctx->staging = nullptr;
+                ctx->staging_fill = 0;
+                if (!ParallelPublish(ctx->job, (uint64_t)ctx->part, ctx->start + ctx->published,
+                                     full, PARALLEL_DOWNLOAD_CHUNK_SIZE))
+                {
+                    ctx->aborted = true;
+                    return false;
+                }
+                ctx->published += PARALLEL_DOWNLOAD_CHUNK_SIZE;
+            }
+        }
+
+        return true;
+    }
+
+    // Worker body: streams one partition through its range request and
+    // publishes the pieces. Runs under ParallelPartThread, which accounts for
+    // the worker slot on the way out.
+    static void ParallelPartRun(ParallelPartArg *arg)
+    {
+        ParallelJob *job = arg->job;
+
+        // Nothing to do for a partition beyond the file size, or one the
+        // state sidecar already fully landed.
+        if (arg->resume_at >= arg->end)
+            return;
+
+        // Staggered pre-allocation: extend the part file up to this
+        // partition's start offset before any connection is opened, so the
+        // range request never idles while the disk zero-fills. The
+        // coordinator only grows the file, so extensions running out of
+        // order are harmless.
+        if (!ParallelEnsureAllocated(job, arg->start))
+        {
+            dbglogger_log("ezremote: worker %d prealloc FAILED target=%llu errno=%d",
+                          arg->index, (unsigned long long)arg->start, errno);
+            ParallelJobError(job, "part %d: cannot pre-allocate to %llu: %s",
+                             arg->index, (unsigned long long)arg->start, strerror(errno));
+            ParallelStop();
+            return;
+        }
+
+        // The pool hands a client out exclusively, so this worker owns its
+        // connection for the whole partition and returns it when done. The
+        // pool creates fresh connections when none is idle.
+        RemoteClient *client = AcquireRemoteClient(job->host_info, true);
+        if (client == nullptr)
+        {
+            dbglogger_log("ezremote: worker %d acquire FAILED (no client)", arg->index);
+            // This partition cannot be downloaded; the job ends incomplete
+            // and the part file stays behind for the next resume.
+            ParallelJobError(job, "no connection available for worker %d", arg->index);
+            return;
+        }
+        parallel_workers_acquired.fetch_add(1);
+        dbglogger_log("ezremote: worker %d acquired client=%p", arg->index, (void *)client);
+        // Several workers run at once: keep the per-connection read buffer
+        // small so the bounded memory stays bounded.
+        client->SetReadBufferSize(DOWNLOAD_READ_BUFFER_SIZE);
+
+        const int attempts = job->retries + 1;
+        uint64_t next_offset = arg->resume_at;
+        bool streamed = false;
+
+        for (int attempt = 0; attempt < attempts && !streamed; attempt++)
+        {
+            if (ParallelStopped() || parallel_abort)
+                break;
+
+            ParallelStreamCtx ctx;
+            ctx.job = job;
+            ctx.part = arg->index;
+            ctx.start = next_offset;
+            ctx.published = 0;
+            ctx.staging = nullptr;
+            ctx.staging_fill = 0;
+            ctx.aborted = false;
+
+            DataSink sink;
+            sink.write = [&ctx](const char *data, size_t data_len)
+            {
+                return ParallelSinkWrite(&ctx, data, data_len);
+            };
+            sink.is_writable = [&ctx]()
+            {
+                return !ctx.aborted;
+            };
+
+            dbglogger_log("ezremote: worker %d attempt %d range [%llu,%llu)",
+                          arg->index, attempt, (unsigned long long)next_offset,
+                          (unsigned long long)arg->end);
+            int range_ret = client->GetRange(job->src, sink, arg->end - next_offset, next_offset);
+            dbglogger_log("ezremote: worker %d attempt %d ret=%d published=%llu last=%s",
+                          arg->index, attempt, range_ret, (unsigned long long)ctx.published,
+                          client->LastResponse());
+            if (range_ret == 1 &&
+                !ctx.aborted && !ParallelStopped() && !parallel_abort)
+            {
+                // Publish the tail piece; it is partial only at the file end.
+                if (ctx.staging != nullptr && ctx.staging_fill > 0)
+                {
+                    char *tail = ctx.staging;
+                    ctx.staging = nullptr;
+                    if (ParallelPublish(job, (uint64_t)arg->index, ctx.start + ctx.published,
+                                        tail, ctx.staging_fill))
+                        streamed = true;
+                }
+                else
+                {
+                    // The range ended on a chunk boundary (or was empty):
+                    // nothing partial is left to publish.
+                    free(ctx.staging);
+                    ctx.staging = nullptr;
+                    streamed = true;
+                }
+                break;
+            }
+
+            if (ctx.aborted || ParallelStopped() || parallel_abort)
+            {
+                free(ctx.staging);
+                ctx.staging = nullptr;
+                break; // cancelled or aborted, not a transfer failure
+            }
+
+            // Retry: drop the partial tail; full chunks were already queued.
+            free(ctx.staging);
+            ctx.staging = nullptr;
+
+            ParallelJobError(job, "part %d at %llu: %s",
+                             arg->index, (unsigned long long)next_offset, client->LastResponse());
+            if (attempt + 1 < attempts)
+            {
+                // Cancel-aware backoff: the stop flag ends the wait early
+                // instead of sleeping the full second.
+                for (int slice = 0; slice < 10; slice++)
+                {
+                    if (ParallelStopped() || parallel_abort)
+                        break;
+                    usleep(100000);
+                }
+            }
+
+            // Resume after the last piece that reached the queue; the writer
+            // still lands those pieces, so the retry only covers the gap.
+            next_offset = ctx.start + ctx.published;
+        }
+
+        ReleaseRemoteClient(client, streamed);
+        dbglogger_log("ezremote: worker %d exit streamed=%d offset=%llu",
+                      arg->index, (int)streamed, (unsigned long long)next_offset);
+    }
+
+    static void *ParallelPartThread(void *argp)
+    {
+        ParallelPartRun((ParallelPartArg *)argp);
+
+        // Account for this worker before waking the writer: once the queue is
+        // empty and no worker is left, the job cannot finish any further.
+        parallel_workers_remaining.fetch_sub(1);
+        std::lock_guard<std::mutex> lk(parallel_queue_mutex);
+        parallel_queue_cv.notify_all();
+        return nullptr;
+    }
+
+    // Consumer: lands pieces as they arrive, in any order. Each piece is
+    // written at its absolute offset under the allocation coordinator lock,
+    // which keeps the allocated size in step with the writes so a staggered
+    // pre-allocation can never shrink the file underneath landed data.
+    static void *ParallelWriterThread(void *argp)
+    {
+        ParallelJob *job = (ParallelJob *)argp;
+        ParallelState state;
+        dbglogger_log("ezremote: writer start parts=%llu size=%llu",
+                      (unsigned long long)job->num_parts, (unsigned long long)job->total_size);
+        state.magic = PARALLEL_STATE_MAGIC;
+        state.version = PARALLEL_STATE_VERSION;
+        state.num_parts = (uint32_t)job->num_parts;
+        state.reserved = 0;
+        state.total_size = job->total_size;
+
+        while (true)
+        {
+            ParallelPendingChunk *node = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(parallel_queue_mutex);
+                while (!parallel_abort && !ParallelStopped() &&
+                       job->total_landed < job->total_size &&
+                       parallel_queue_head == nullptr &&
+                       parallel_workers_remaining.load() > 0)
+                    parallel_queue_cv.wait_for(lk, std::chrono::milliseconds(250));
+
+                if (parallel_abort || ParallelStopped() || job->total_landed >= job->total_size)
+                    break;
+                if (parallel_queue_head == nullptr)
+                    break; // no worker left and nothing queued: job stays incomplete
+
+                // Plain FIFO: pieces may land out of order; each write is
+                // self-contained at its own offset.
+                node = parallel_queue_head;
+                parallel_queue_head = node->next;
+                if (parallel_queue_head == nullptr)
+                    parallel_queue_tail = nullptr;
+                parallel_queue_count--;
+                // A slot just opened: workers blocked in ParallelPublish can
+                // continue.
+                parallel_queue_cv.notify_all();
+            }
+
+            uint64_t offset = node->offset;
+            uint64_t size = node->size;
+
+            bool wrote = false;
+            {
+                std::lock_guard<std::mutex> lk(parallel_alloc_mutex);
+                wrote = (FS::Seek(job->part_fd, offset) == (int64_t)offset) &&
+                        ((uint64_t)FS::Write(job->part_fd, node->data, (uint32_t)size) == size);
+                if (wrote && offset + size > parallel_allocated)
+                    parallel_allocated = offset + size;
+            }
+
+            if (!wrote)
+            {
+                dbglogger_log("ezremote: writer write FAILED offset=%llu size=%llu errno=%d",
+                              (unsigned long long)offset, (unsigned long long)size, errno);
+                ParallelJobError(job, "piece at %llu: write failed: %s",
+                                 (unsigned long long)offset, strerror(errno));
+                free(node->data);
+                free(node);
+                ParallelStop();
+                break;
+            }
+
+            // Within a partition pieces arrive in stream order and the queue
+            // is FIFO, so the landed count is always a contiguous prefix.
+            job->landed[node->part] = offset + size - node->part * job->part_size;
+            job->total_landed += size;
+
+            ParallelReportProgress(job);
+
+            if (job->state_fd >= 0)
+            {
+                // Rewrite the whole sidecar; a torn write would only cost a
+                // resume, never data.
+                memcpy(state.landed, job->landed, sizeof(state.landed));
+                FS::Seek(job->state_fd, 0);
+                FS::Write(job->state_fd, &state, (uint32_t)sizeof(state));
+            }
+
+            free(node->data);
+            free(node);
+
+            // The queue just shrank: workers blocked for room can publish.
+            parallel_queue_mutex.lock();
+            parallel_queue_cv.notify_all();
+            parallel_queue_mutex.unlock();
+        }
+
+        // Drop anything still queued so no piece buffer leaks (abort/stop
+        // paths; on a clean finish the queue is already empty).
+        {
+            std::unique_lock<std::mutex> lk(parallel_queue_mutex);
+            ParallelPendingChunk *node = parallel_queue_head;
+            while (node != nullptr)
+            {
+                ParallelPendingChunk *next = node->next;
+                free(node->data);
+                free(node);
+                node = next;
+            }
+            parallel_queue_head = nullptr;
+            parallel_queue_tail = nullptr;
+            parallel_queue_count = 0;
+        }
+        dbglogger_log("ezremote: writer exit landed=%llu/%llu abort=%d stopped=%d",
+                      (unsigned long long)job->total_landed, (unsigned long long)job->total_size,
+                      (int)parallel_abort.load(), (int)ParallelStopped());
+        return nullptr;
+    }
+
+    static std::string PartialPath(const std::string &path)
+    {
+        return path + ".part";
+    }
+
+    // The old single-stream path downloaded into "<dest>.tmp". Migrate a
+    // leftover one onto the ".part" name so its contiguous prefix can be
+    // remapped onto the partitions instead of starting over.
+    static void MigrateLegacyTmpFile(const std::string &dest_path)
+    {
+        std::string tmp = dest_path + ".tmp";
+        std::string part = PartialPath(dest_path);
+        if (FS::FileExists(tmp) && !FS::FileExists(part))
+            FS::Rename(tmp, part);
+    }
+
+    // Effective worker count for one download: the client-provided value when
+    // set, otherwise the server default, clamped to the supported range.
+    static int BgDownloadThreads(const BgDownloadData &item)
+    {
+        int num_threads = item.num_of_threads > 0 ? item.num_of_threads
+                                                  : EZ_SERVER_PARALLEL_DOWNLOAD_THREADS;
+        if (num_threads < 1)
+            num_threads = 1;
+        if (num_threads > MAX_PARALLEL_DOWNLOAD_THREADS)
+            num_threads = MAX_PARALLEL_DOWNLOAD_THREADS;
+        return num_threads;
+    }
+
+    // Effective per-worker retry count for one download: the client-provided
+    // value when set (0 means "no retries"), otherwise the server default.
+    static int BgDownloadRetries(const BgDownloadData &item)
+    {
+        int retries = item.retries >= 0 ? item.retries : EZ_SERVER_PARALLEL_DOWNLOAD_RETRIES;
+        if (retries < 0)
+            retries = 0;
+        else if (retries > 20)
+            retries = 20;
+        return retries;
+    }
+
+    // Downloads into "<dest>.part" and resumes from its current size when a
+    // previous attempt was interrupted. The partial file is kept on failure.
+    // Used when the file size is unknown or the parallel pipeline could not
+    // start. Returns 1 on success, 0 on failure or stop, and 2 when no
+    // connection could be established at all - the caller then leaves the
+    // item untouched for the next pass instead of counting an attempt.
+    static int DownloadFileResumable(BgDownloadData &item)
+    {
+        std::string dest_path = item.dest_path;
+        std::string part = PartialPath(dest_path);
+        std::string state_path = part + ".state";
+
+        MigrateLegacyTmpFile(dest_path);
+
+        // A .state sidecar means the part file came from the parallel
+        // downloader: pieces land out of order and the file is pre-allocated,
+        // so its size is not a resume offset. When the sidecar says every
+        // partition landed, the file is really complete and only the final
+        // rename is missing - finish it instead of downloading again.
+        // Otherwise the pair cannot be trusted: discard both and start over.
+        if (FS::FileExists(state_path))
+        {
+            bool complete = false;
+            ParallelState st;
+            memset(&st, 0, sizeof(st));
+            if (FS::GetSize(state_path) == (int64_t)sizeof(ParallelState))
+            {
+                int fd = FS::OpenRead(state_path);
+                if (fd >= 0)
+                {
+                    if (FS::Read(fd, &st, (uint32_t)sizeof(ParallelState)) == (int)sizeof(ParallelState) &&
+                        st.magic == PARALLEL_STATE_MAGIC &&
+                        st.version == PARALLEL_STATE_VERSION &&
+                        st.total_size == item.file_size &&
+                        st.num_parts >= 1 &&
+                        st.num_parts <= MAX_PARALLEL_DOWNLOAD_THREADS)
+                    {
+                        bool valid = true;
+                        uint64_t sum = 0;
+                        uint64_t side_part_size = (item.file_size + st.num_parts - 1) / st.num_parts;
+                        for (uint32_t i = 0; i < st.num_parts; i++)
+                        {
+                            uint64_t pstart = (uint64_t)i * side_part_size;
+                            uint64_t pend = MIN(pstart + side_part_size, item.file_size);
+                            uint64_t psize = pend > pstart ? pend - pstart : 0;
+                            if (st.landed[i] > psize)
+                            {
+                                valid = false;
+                                break;
+                            }
+                            sum += st.landed[i];
+                        }
+                        complete = valid && sum == item.file_size &&
+                                   FS::GetSize(part) == (int64_t)item.file_size;
+                    }
+                    FS::Close(fd);
+                }
+            }
+
+            if (complete)
+            {
+                int ret = FS::Move(part, dest_path) ? 1 : 0;
+                if (ret)
+                    FS::Rm(state_path);
+                return ret;
+            }
+
+            FS::Rm(state_path);
+            FS::Rm(part);
+        }
+
+        int attempts = BgDownloadRetries(item) + 1;
+        bool ever_connected = false;
+
+        for (int attempt = 0; attempt < attempts; attempt++)
+        {
+            if (ParallelStopped())
+                return 0;
+
+            RemoteClient *client = AcquireRemoteClient(item.host_info, true);
+            if (client == nullptr)
+            {
+                dbglogger_log("ezremote: resumable acquire FAILED (attempt %d)", attempt);
+                if (attempt + 1 < attempts)
+                    sleep(1);
+                continue;
+            }
+            ever_connected = true;
+            client->SetReadBufferSize(DOWNLOAD_READ_BUFFER_SIZE);
+
+            int64_t existing = FS::GetSize(part);
+            uint64_t offset = existing > 0 ? (uint64_t)existing : 0;
+            if (item.file_size > 0 && offset > item.file_size)
+            {
+                // The remote size changed or an earlier server ignored the
+                // range request. Start over rather than keep bad data.
+                FS::Rm(part);
+                offset = 0;
+            }
+
+            if (item.file_size > 0 && offset == item.file_size)
+            {
+                // A complete prefix that never got renamed: finish the job.
+                ReleaseRemoteClient(client, true);
+                int ret = FS::Move(part, dest_path) ? 1 : 0;
+                return ret;
+            }
+
+            FS::MkDirs(dest_path, true);
+
+            g_bytes_transfered = &(item.bytes_transfered);
+            if (item.host_info.type == CLIENT_TYPE_FTP)
+            {
+                FtpClient *ftpclient = (FtpClient *)client;
+                g_dl_offset = offset;
+                ftpclient->SetCallbackBytes(1);
+                ftpclient->SetCallbackXferFunction(DownloadFtpCallback);
+            }
+
+            int ret = client->Get(part, item.src_path.c_str(), offset);
+            dbglogger_log("ezremote: resumable Get %s offset=%llu ret=%d size=%lld last=%s",
+                          part.c_str(), (unsigned long long)offset, ret,
+                          (long long)FS::GetSize(part), client->LastResponse());
+            bool done = (ret == 1) &&
+                        (item.file_size == 0 || FS::GetSize(part) == (int64_t)item.file_size);
+
+            if (done)
+            {
+                ReleaseRemoteClient(client, true);
+                int result = FS::Move(part, dest_path) ? 1 : 0;
+                return result;
+            }
+
+            ReleaseRemoteClient(client, false);
+
+            if (ParallelStopped())
+                return 0;
+
+            if (attempt + 1 < attempts)
+            {
+                // Cancel-aware backoff in 100 ms slices.
+                for (int slice = 0; slice < 10 && !ParallelStopped(); slice++)
+                    usleep(100000);
+            }
+        }
+
+        if (!ever_connected)
+            return 2;
+        return 0;
+    }
+
+    // Downloads item.file_size bytes into "<dest>.part" through
+    // EZ_SERVER_PARALLEL_DOWNLOAD_THREADS partitioned range streams. The part
+    // file and its ".state" sidecar survive failures and cancellations so the
+    // next run resumes per partition. Returns 1 when the file completed and
+    // was renamed, 0 when it failed or was stopped (the part file stays behind
+    // for the next resume), and 2 when no worker could reach the source at
+    // all - the caller then leaves the item untouched for the next pass.
+    static int DownloadFileParallel(BgDownloadData &item)
+    {
+        std::string dest_path = item.dest_path;
+        std::string part = PartialPath(dest_path);
+        std::string state_path = part + ".state";
+        uint64_t total_size = item.file_size;
+
+        int num_threads = BgDownloadThreads(item);
+        int retries = BgDownloadRetries(item);
+
+        const uint64_t part_size = (total_size + (uint64_t)num_threads - 1) / (uint64_t)num_threads;
+
+        // The pipeline is a single global instance. A second concurrent
+        // parallel download queues here instead of racing on the shared
+        // state. Stopped while queued: stop quietly.
+        while (!parallel_job_mutex.try_lock())
+        {
+            if (ParallelStopped())
+                return 0;
+            usleep(250000);
+        }
+        std::lock_guard<std::mutex> pipeline_lock(parallel_job_mutex, std::adopt_lock);
+
+        parallel_error[0] = '\0';
+        parallel_workers_acquired.store(0);
+
+        MigrateLegacyTmpFile(dest_path);
+
+        FS::MkDirs(dest_path, true);
+
+        // Read the resume sidecar. It is only trusted when it matches the
+        // current layout (magic, version, partition count, file size) and
+        // the part file still holds every landed byte. A sidecar from a
+        // different layout describes out-of-order data and is dropped with
+        // the part file; a part file without any sidecar can only be the
+        // contiguous prefix the single-stream resumable path leaves behind,
+        // so it is remapped onto the current partitions instead.
+        ParallelState st;
+        memset(&st, 0, sizeof(st));
+        bool resume = false;
+        bool sidecar_present = false;
+        uint64_t state_sum = 0;
+
+        if (FS::FileExists(state_path))
+        {
+            sidecar_present = true;
+            if (FS::GetSize(state_path) == (int64_t)sizeof(ParallelState))
+            {
+                int fd = FS::OpenRead(state_path);
+                if (fd >= 0)
+                {
+                    if (FS::Read(fd, &st, (uint32_t)sizeof(ParallelState)) == (int)sizeof(ParallelState) &&
+                        st.magic == PARALLEL_STATE_MAGIC &&
+                        st.version == PARALLEL_STATE_VERSION &&
+                        st.num_parts == (uint32_t)num_threads &&
+                        st.total_size == total_size)
+                    {
+                        bool valid = true;
+                        uint64_t max_end = 0;
+                        for (int i = 0; i < num_threads; i++)
+                        {
+                            uint64_t pstart = (uint64_t)i * part_size;
+                            uint64_t pend = MIN(pstart + part_size, total_size);
+                            uint64_t psize = pend > pstart ? pend - pstart : 0;
+                            if (st.landed[i] > psize)
+                            {
+                                valid = false;
+                                break;
+                            }
+                            state_sum += st.landed[i];
+                            if (pstart + st.landed[i] > max_end)
+                                max_end = pstart + st.landed[i];
+                        }
+
+                        int64_t part_size_on_disk = FS::GetSize(part);
+                        if (valid && state_sum == total_size && part_size_on_disk == (int64_t)total_size)
+                        {
+                            // Every piece landed before the previous run renamed
+                            // it: finish the job.
+                            FS::Close(fd);
+                            int ret = FS::Move(part, dest_path) ? 1 : 0;
+                            if (ret)
+                                FS::Rm(state_path);
+                            return ret;
+                        }
+
+                        resume = valid && state_sum < total_size && part_size_on_disk >= (int64_t)max_end;
+                    }
+                    FS::Close(fd);
+                }
+            }
+        }
+
+        if (!resume && !sidecar_present)
+        {
+            // The thread count changed since the last run (e.g. 1 -> 2). The
+            // part file is a contiguous prefix from the resumable path: map
+            // its landed bytes onto the new partitions, so the ones already
+            // complete are skipped and only the trailing ones stream.
+            int64_t on_disk = FS::GetSize(part);
+            if (on_disk == (int64_t)total_size)
+            {
+                // A complete prefix that never got renamed: finish the job.
+                int ret = FS::Move(part, dest_path) ? 1 : 0;
+                return ret;
+            }
+
+            if (on_disk > 0 && (uint64_t)on_disk < total_size)
+            {
+                st.magic = PARALLEL_STATE_MAGIC;
+                st.version = PARALLEL_STATE_VERSION;
+                st.num_parts = (uint32_t)num_threads;
+                st.total_size = total_size;
+                for (int i = 0; i < num_threads; i++)
+                {
+                    uint64_t pstart = (uint64_t)i * part_size;
+                    uint64_t pend = MIN(pstart + part_size, total_size);
+                    uint64_t psize = pend > pstart ? pend - pstart : 0;
+                    int64_t landed_here = on_disk - (int64_t)pstart;
+                    st.landed[i] = landed_here > 0 ? (uint64_t)MIN((int64_t)psize, landed_here) : 0;
+                    state_sum += st.landed[i];
+                }
+
+                // From here on the sidecar must exist: without it a later run
+                // could not tell this file apart from out-of-order data. If
+                // it cannot be written, fall through to the fresh start,
+                // which discards the part file too.
+                int fd = FS::Create(state_path);
+                if (fd >= 0)
+                {
+                    FS::Write(fd, &st, (uint32_t)sizeof(st));
+                    FS::Close(fd);
+                    resume = true;
+                }
+            }
+            // No part file, or one larger than the file: the fresh start
+            // below discards it and begins over.
+        }
+
+        int part_fd = -1;
+        if (resume)
+        {
+            part_fd = FS::OpenUpdate(part);
+            if (part_fd < 0)
+            {
+                // A leftover file that cannot even be opened is discarded and
+                // the download starts over.
+                FS::Rm(state_path);
+                FS::Rm(part);
+                resume = false;
+            }
+        }
+
+        if (!resume)
+        {
+            FS::Rm(state_path);
+            FS::Rm(part);
+            memset(&st, 0, sizeof(st));
+
+            part_fd = FS::Create(part);
+            if (part_fd < 0)
+            {
+                // The filesystem would not hold a new file. Fall back to the
+                // single-stream resumable download.
+                return DownloadFileResumable(item);
+            }
+
+            // Write the zeroed state file.
+            // The sidecar is required: a part file without one cannot be
+            // told apart from out-of-order data by a later run, so without
+            // it the parallel path is abandoned.
+            st.magic = PARALLEL_STATE_MAGIC;
+            st.version = PARALLEL_STATE_VERSION;
+            st.num_parts = (uint32_t)num_threads;
+            st.total_size = total_size;
+            int fd = FS::Create(state_path);
+            if (fd < 0)
+            {
+                FS::Close(part_fd);
+                FS::Rm(part);
+                return DownloadFileResumable(item);
+            }
+            FS::Write(fd, &st, (uint32_t)sizeof(st));
+            FS::Close(fd);
+        }
+
+        int state_fd = FS::OpenUpdate(state_path);
+        if (state_fd < 0)
+        {
+            // Same reason as above: never leave a part file whose layout
+            // cannot be verified later.
+            FS::Close(part_fd);
+            FS::Rm(state_path);
+            FS::Rm(part);
+            return DownloadFileResumable(item);
+        }
+
+        uint64_t already = resume ? state_sum : 0;
+
+        if (already > 0)
+            Util::Notify("Resuming %s at %.2f MB", dest_path.c_str(),
+                         already / (1024.0 * 1024.0));
+
+        dbglogger_log("ezremote: parallel start %s size=%llu threads=%d retries=%d resume=%d already=%llu",
+                      dest_path.c_str(), (unsigned long long)total_size, num_threads, retries,
+                      (int)resume, (unsigned long long)already);
+
+        {
+            int64_t on_disk = FS::GetSize(part);
+            std::lock_guard<std::mutex> lk(parallel_alloc_mutex);
+            parallel_allocated = on_disk > 0 ? (uint64_t)on_disk : 0;
+        }
+
+        parallel_abort = false;
+        parallel_workers_remaining.store(num_threads);
+
+        {
+            std::lock_guard<std::mutex> lk(parallel_queue_mutex);
+            parallel_queue_head = nullptr;
+            parallel_queue_tail = nullptr;
+            parallel_queue_count = 0;
+            parallel_queue_cap = (uint64_t)num_threads * PARALLEL_DOWNLOAD_QUEUE_CHUNKS_PER_THREAD;
+        }
+
+        ParallelJob job;
+        job.src = item.src_path.c_str();
+        job.part_path = part;
+        job.total_size = total_size;
+        job.num_parts = (uint64_t)num_threads;
+        job.part_size = part_size;
+        job.total_landed = already;
+        memcpy(job.landed, st.landed, sizeof(job.landed));
+        job.error[0] = '\0';
+        job.part_fd = part_fd;
+        job.state_fd = state_fd;
+        job.retries = retries;
+        job.host_info = item.host_info;
+        job.item = &item;
+
+        ParallelReportProgress(&job);
+
+        // One writer lands pieces as they arrive, in any order; one worker
+        // per partition streams its range and publishes the pieces.
+        pthread_t writer_thread;
+        int writer_res = pthread_create(&writer_thread, NULL, ParallelWriterThread, &job);
+        bool writer_ok = (writer_res == 0);
+        dbglogger_log("ezremote: writer thread create rc=%d", writer_res);
+        if (!writer_ok)
+        {
+            // Without the writer nothing can be landed. Fall back to the
+            // single-stream resumable download. The part file must go too:
+            // pieces land out of order, so it is not a valid prefix for the
+            // single-stream resume path.
+            FS::Close(part_fd);
+            if (state_fd >= 0)
+                FS::Close(state_fd);
+            FS::Rm(state_path);
+            FS::Rm(part);
+            return DownloadFileResumable(item);
+        }
+
+        ParallelPartArg args[MAX_PARALLEL_DOWNLOAD_THREADS];
+        pthread_t thread_ids[MAX_PARALLEL_DOWNLOAD_THREADS];
+        int num_workers = 0;
+        for (int i = 0; i < num_threads; i++)
+        {
+            args[i].job = &job;
+            args[i].index = i;
+            args[i].start = (uint64_t)i * part_size;
+            args[i].end = MIN(args[i].start + part_size, total_size);
+            args[i].resume_at = args[i].start + job.landed[i];
+
+            // Claim the worker slot before the thread can run, so a worker
+            // that fails to start is still accounted for.
+            int res = pthread_create(&thread_ids[num_workers], NULL, ParallelPartThread, &args[i]);
+            dbglogger_log("ezremote: worker %d spawn [%llu,%llu) resume_at=%llu rc=%d",
+                          i, (unsigned long long)args[i].start, (unsigned long long)args[i].end,
+                          (unsigned long long)args[i].resume_at, res);
+            if (res != 0)
+            {
+                ParallelJobError(&job, "failed to start worker %d", i);
+                parallel_workers_remaining.fetch_sub(1);
+                std::lock_guard<std::mutex> lk(parallel_queue_mutex);
+                parallel_queue_cv.notify_all();
+                continue;
+            }
+            num_workers++;
+        }
+
+        // Workers stop once their partition is streamed or the job aborts;
+        // the writer stops once every piece has landed, the job aborts, or no
+        // worker is left to feed it.
+        for (int i = 0; i < num_workers; i++)
+            pthread_join(thread_ids[i], NULL);
+        pthread_join(writer_thread, NULL);
+
+        FS::Close(part_fd);
+        if (state_fd >= 0)
+            FS::Close(state_fd);
+
+        bool all_done = (job.total_landed == total_size) && !ParallelStopped();
+
+        dbglogger_log("ezremote: parallel end %s all_done=%d landed=%llu/%llu acquired=%d stopped=%d error=%s",
+                      dest_path.c_str(), (int)all_done, (unsigned long long)job.total_landed,
+                      (unsigned long long)total_size, parallel_workers_acquired.load(),
+                      (int)ParallelStopped(), job.error);
+
+        if (all_done)
+        {
+            int ret = FS::Move(part, dest_path) ? 1 : 0;
+            if (ret)
+                FS::Rm(state_path);
+            return ret;
+        }
+
+        // Keep the part file and state file so the next run can resume from
+        // the first missing piece of each partition.
+        if (job.error[0] != '\0')
+            snprintf(parallel_error, sizeof(parallel_error), "%s", job.error);
+
+        // Nobody even reached the source: leave the item for the next pass
+        // without counting an attempt, like the old acquire-failure path.
+        if (parallel_workers_acquired.load() == 0 && !ParallelStopped())
+            return 2;
+
+        return 0;
+    }
+
+    // Routes one background download to the parallel pipeline when the file
+    // size is known, and to the single-stream resumable path otherwise.
+    static int DownloadBgFile(BgDownloadData &item)
+    {
+        if (item.file_size > 0 && BgDownloadThreads(item) > 1)
+            return DownloadFileParallel(item);
+        return DownloadFileResumable(item);
+    }
+
     void launch_game_by_title_id(const char* titleId, const int userId)
     {
         sceLncUtilInitialize();
@@ -400,10 +1531,6 @@ namespace HttpServer
 
     void *DownloadFilesThread(void *argp)
     {
-        char temp_file[2049];
-        uint64_t tmp_file_size;
-        int ret;
-
         while (!stop_download)
         {
             // Wait while paused (e.g. during rest mode)
@@ -434,121 +1561,76 @@ namespace HttpServer
             if (removed_any)
                 CONFIG::SaveBgDownloadData();
 
-            for (int i=0; i < bg_download_list.size(); i++)
+            for (size_t i = 0; i < bg_download_list.size(); i++)
             {
+                BgDownloadData &item = bg_download_list[i];
+
                 if (bg_download_list[i].state == STATE_PENDING)
                 {
-                    // The pool hands a client out exclusively, so the download
-                    // owns its connection for the whole file and returns it to
-                    // the pool when it is done.
-                    RemoteClient *tmp_client = AcquireRemoteClient(bg_download_list[i].host_info, true);
-                    if (tmp_client == nullptr)
-                    {
-                        continue;;
-                    }
+                    Util::Notify("Started download %s", item.dest_path.c_str());
 
-                    g_bytes_transfered = &(bg_download_list[i].bytes_transfered);
-                    if (bg_download_list[i].host_info.type == CLIENT_TYPE_FTP)
-                    {
-
-                        FtpClient *ftpclient = (FtpClient*)tmp_client;
-                        g_dl_offset = 0;
-                        ftpclient->SetCallbackBytes(1);
-                        ftpclient->SetCallbackXferFunction(DownloadFtpCallback);
-                    }
-
-                    bg_download_list[i].state = STATE_DOWNLOADING;
+                    item.state = STATE_DOWNLOADING;
                     CONFIG::SaveBgDownloadData();
 
-                    snprintf(temp_file, sizeof(temp_file), "%s.tmp", bg_download_list[i].dest_path.c_str());
-                    Util::Notify("Started download %s", bg_download_list[i].dest_path.c_str());
-
-                    ret = tmp_client->Get(temp_file, bg_download_list[i].src_path);
-
-                    if (ret == 0)
+                    int ret = DownloadBgFile(item);
+                    if (ret == 1)
                     {
-                        if (!in_rest_mode)
-                        {
-                            bg_download_list[i].state = STATE_FAILED;
-                            Util::Notify("Failed to download %s", bg_download_list[i].dest_path.c_str());
-                        }
-                        ReleaseRemoteClient(tmp_client, false);
+                        item.state = STATE_SUCCESS;
+                        Util::Notify("Completed download %s", item.dest_path.c_str());
+                    }
+                    else if (ret == 0 && !ParallelStopped())
+                    {
+                        // A real failure: mark it and back off. The part file
+                        // and sidecar stay behind so the next pass resumes.
+                        item.state = STATE_FAILED;
+                        Util::Notify("Failed to download %s", item.dest_path.c_str());
+                    }
+                    // ret == 2: the source could not be reached at all; leave
+                    // the item as-is for the next pass, without an attempt.
+
+                    CONFIG::SaveBgDownloadData();
+
+                    if (ret != 1)
+                    {
+                        if (ParallelStopped())
+                            break; // rest mode or shutdown: stop the pass quietly
                         sleep(5);
                         break;
                     }
-                    else
-                    {
-                        FS::Rename(temp_file, bg_download_list[i].dest_path);
-                        Util::Notify("Completed download %s", bg_download_list[i].dest_path.c_str());
-                        bg_download_list[i].state = STATE_SUCCESS;
-                    }
+                }
+                else if (item.state == STATE_DOWNLOADING || item.state == STATE_RESUMED ||
+                         (item.state == STATE_FAILED && item.failed_attempts < 5))
+                {
+                    // Resume an interrupted download. The sidecar decides how
+                    // much of the file already landed; the part file is kept
+                    // across failures so the next pass continues from it.
+                    Util::Notify("Resuming download %s", item.dest_path.c_str());
+
+                    item.state = STATE_RESUMED;
                     CONFIG::SaveBgDownloadData();
 
-                    ReleaseRemoteClient(tmp_client, true);
-                }
-                else if (bg_download_list[i].state == STATE_DOWNLOADING || (bg_download_list[i].state == STATE_FAILED && bg_download_list[i].failed_attempts < 5))
-                {
-                    // Resume interrupted download
-                    // The pool hands a client out exclusively, so the download
-                    // owns its connection for the whole file and returns it to
-                    // the pool when it is done.
-                    RemoteClient *tmp_client = AcquireRemoteClient(bg_download_list[i].host_info, true);
-                    if (tmp_client == nullptr)
+                    int ret = DownloadBgFile(item);
+                    if (ret == 1)
                     {
-                        continue;
+                        item.state = STATE_SUCCESS;
+                        Util::Notify("Completed download %s", item.dest_path.c_str());
+                    }
+                    else if (ret == 0 && !ParallelStopped())
+                    {
+                        item.state = STATE_FAILED;
+                        item.failed_attempts++;
+                        Util::Notify("Failed to download %s. Attempt %d", item.dest_path.c_str(), item.failed_attempts);
                     }
 
-                    g_bytes_transfered = &(bg_download_list[i].bytes_transfered);
-                    if (bg_download_list[i].host_info.type == CLIENT_TYPE_FTP)
-                    {
+                    CONFIG::SaveBgDownloadData();
 
-                        FtpClient *ftpclient = (FtpClient*)tmp_client;
-                        ftpclient->SetCallbackBytes(1);
-                        ftpclient->SetCallbackXferFunction(DownloadFtpCallback);
-                    }
-
-                    bg_download_list[i].state = STATE_RESUMED;
-
-                    snprintf(temp_file, sizeof(temp_file), "%s.tmp", bg_download_list[i].dest_path.c_str());
-                    // Check if temp file still exists, if exists then resume download
-                    Util::Notify("Resuming download %s", bg_download_list[i].dest_path.c_str());
-                    if (FS::FileExists(temp_file))
+                    if (ret != 1)
                     {
-                        tmp_file_size = FS::GetSize(temp_file);
-                        g_dl_offset = tmp_file_size;
-                        ret = tmp_client->Get(temp_file, bg_download_list[i].src_path, tmp_file_size);
-                    }
-                    else
-                    {
-                        g_dl_offset = 0;
-                        ret = tmp_client->Get(temp_file, bg_download_list[i].src_path);
-                    }
-
-                    if (ret == 0)
-                    {
-                        if (!in_rest_mode)
-                        {
-                            bg_download_list[i].state = STATE_FAILED;
-                            bg_download_list[i].failed_attempts++;
-                            Util::Notify("Failed to download %s. Attempt %d", bg_download_list[i].dest_path.c_str(), bg_download_list[i].failed_attempts);
-                            if (bg_download_list[i].failed_attempts >= 5)
-                            {
-                                CONFIG::SaveBgDownloadData();
-                            }
-                        }
-                        ReleaseRemoteClient(tmp_client, false);
-                        sleep(bg_download_list[i].failed_attempts * 5);
+                        if (ParallelStopped())
+                            break; // rest mode or shutdown: stop the pass quietly
+                        sleep(item.failed_attempts * 5);
                         break;
                     }
-                    else
-                    {
-                        FS::Rename(temp_file, bg_download_list[i].dest_path);
-                        Util::Notify("Completed download %s", bg_download_list[i].dest_path.c_str());
-                        bg_download_list[i].state = STATE_SUCCESS;
-                    }
-                    CONFIG::SaveBgDownloadData();
-
-                    ReleaseRemoteClient(tmp_client, true);
                 }
             }
 
@@ -614,6 +1696,9 @@ namespace HttpServer
                 res.status = 500;
                 return;
             }
+            // The install streams one file to the PS4 installer: larger read
+            // buffers improve throughput than the download-path size.
+            tmp_client->SetReadBufferSize(PKG_INSTALL_READ_BUFFER_SIZE);
 
             std::string path = pkg_host_data->path;
 
@@ -674,6 +1759,16 @@ namespace HttpServer
                 download_data.bytes_transfered = 0;
                 download_data.timestamp = Util::GetTick();
                 download_data.failed_attempts = 0;
+
+                // Optional per-download transfer settings. Absent fields keep
+                // the -1 "not set" sentinel so the download uses the server
+                // defaults instead.
+                json_object *retries_obj = json_object_object_get(jobj, "retries");
+                if (retries_obj != nullptr)
+                    download_data.retries = json_object_get_int(retries_obj);
+                json_object *threads_obj = json_object_object_get(jobj, "num_of_threads");
+                if (threads_obj != nullptr)
+                    download_data.num_of_threads = json_object_get_int(threads_obj);
 
                 if (download_data.host_info.url.empty() || download_data.src_path.empty() || download_data.dest_path.empty())
                 {
@@ -1116,13 +2211,27 @@ namespace HttpServer
 
     void StartDownloadThread()
     {
-        pthread_create(&bg_download_thread, NULL, DownloadFilesThread, NULL);
+        if (bg_download_thread_started)
+            return;
+        if (pthread_create(&bg_download_thread, NULL, DownloadFilesThread, NULL) == 0)
+            bg_download_thread_started = true;
     }
 
     void StopDownloadThread()
     {
         stop_download = true;
-        pthread_cancel(bg_download_thread);
+        if (!bg_download_thread_started)
+            return;
+        bg_download_thread_started = false;
+        // Wake the thread if it is blocked waiting for rest mode to end, then
+        // let it drain cleanly. The pipeline threads poll stop_download and
+        // abort their in-flight transfers, so no pthread_cancel is needed -
+        // cancelling a thread that holds one of the pipeline locks would
+        // deadlock every later download.
+        pthread_mutex_lock(&download_pause_mutex);
+        pthread_cond_broadcast(&download_pause_cond);
+        pthread_mutex_unlock(&download_pause_mutex);
+        pthread_join(bg_download_thread, NULL);
     }
 
     bool IsStarted()

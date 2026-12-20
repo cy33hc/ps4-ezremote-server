@@ -16,7 +16,9 @@
 #include "clients/ftpclient.h"
 #include "util.h"
 
-#define FTP_CLIENT_BUFSIZ 1048576
+// 256K chunk buffers: parallel downloads run several workers at once, and
+// each pooled connection also holds one of these for its control channel.
+#define FTP_CLIENT_BUFSIZ 262144
 #define ACCEPT_TIMEOUT 30
 
 /* io types */
@@ -854,10 +856,10 @@ int FtpClient::FtpXfer(const std::string &localfile, const std::string &path, ft
 		return 0;
 	}
 
-	dbuf = static_cast<char *>(malloc(FTP_CLIENT_BUFSIZ));
+	dbuf = static_cast<char *>(malloc(read_buffer_size));
 	if ((type == FtpClient::filewrite) || (type == FtpClient::filewriteappend))
 	{
-		while ((l = read(local, dbuf, FTP_CLIENT_BUFSIZ)) > 0)
+		while ((l = read(local, dbuf, read_buffer_size)) > 0)
 		{
 			if ((c = FtpWrite(dbuf, l, nData)) < l)
 			{
@@ -867,7 +869,7 @@ int FtpClient::FtpXfer(const std::string &localfile, const std::string &path, ft
 	}
 	else
 	{
-		while ((l = FtpRead(dbuf, FTP_CLIENT_BUFSIZ, nData)) > 0)
+		while ((l = FtpRead(dbuf, read_buffer_size, nData)) > 0)
 		{
 			if (write(local, dbuf, l) <= 0)
 			{
@@ -1252,19 +1254,19 @@ int FtpClient::GetRange(const std::string &path, DataSink &sink, uint64_t size, 
 		return 0;
 	}
 
-	char *buf = (char*)malloc(FTP_CLIENT_BUFSIZ);
+	char *buf = (char*)malloc(read_buffer_size);
 	if (buf == NULL)
 	{
 		FtpClose(nData);
 		mp_ftphandle->offset = 0;
-		sprintf(mp_ftphandle->response, "Failed to allocate %u bytes", FTP_CLIENT_BUFSIZ);
+		sprintf(mp_ftphandle->response, "Failed to allocate %u bytes", read_buffer_size);
 		return 0;
 	}
 
 	size_t bytes_remaining = size;
 	while (bytes_remaining > 0)
 	{
-		size_t bytes_to_read = std::min<size_t>(FTP_CLIENT_BUFSIZ, bytes_remaining);
+		size_t bytes_to_read = std::min<size_t>(read_buffer_size, bytes_remaining);
 		int count = FtpRead(buf, (int)bytes_to_read, nData);
 		if (count <= 0)
 		{

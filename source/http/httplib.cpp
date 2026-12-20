@@ -1560,16 +1560,17 @@ bool read_headers(Stream &strm, Headers &headers) {
 
 bool read_content_with_length(Stream &strm, uint64_t len,
                                      Progress progress,
-                                     ContentReceiverWithProgress out) {
-  char buf[CPPHTTPLIB_RECV_BUFSIZ];
+                                     ContentReceiverWithProgress out,
+                                     size_t read_buffer_size) {
+  std::vector<char> buf(read_buffer_size);
 
   uint64_t r = 0;
   while (r < len) {
     auto read_len = static_cast<size_t>(len - r);
-    auto n = strm.read(buf, (std::min)(read_len, CPPHTTPLIB_RECV_BUFSIZ));
+    auto n = strm.read(buf.data(), (std::min)(read_len, read_buffer_size));
     if (n <= 0) { return false; }
 
-    if (!out(buf, static_cast<size_t>(n), r, len)) { return false; }
+    if (!out(buf.data(), static_cast<size_t>(n), r, len)) { return false; }
     r += static_cast<uint64_t>(n);
 
     if (progress) {
@@ -1580,26 +1581,28 @@ bool read_content_with_length(Stream &strm, uint64_t len,
   return true;
 }
 
-void skip_content_with_length(Stream &strm, uint64_t len) {
-  char buf[CPPHTTPLIB_RECV_BUFSIZ];
+void skip_content_with_length(Stream &strm, uint64_t len,
+                              size_t read_buffer_size) {
+  std::vector<char> buf(read_buffer_size);
   uint64_t r = 0;
   while (r < len) {
     auto read_len = static_cast<size_t>(len - r);
-    auto n = strm.read(buf, (std::min)(read_len, CPPHTTPLIB_RECV_BUFSIZ));
+    auto n = strm.read(buf.data(), (std::min)(read_len, read_buffer_size));
     if (n <= 0) { return; }
     r += static_cast<uint64_t>(n);
   }
 }
 
 bool read_content_without_length(Stream &strm,
-                                        ContentReceiverWithProgress out) {
-  char buf[CPPHTTPLIB_RECV_BUFSIZ];
+                                        ContentReceiverWithProgress out,
+                                        size_t read_buffer_size) {
+  std::vector<char> buf(read_buffer_size);
   uint64_t r = 0;
   for (;;) {
-    auto n = strm.read(buf, CPPHTTPLIB_RECV_BUFSIZ);
+    auto n = strm.read(buf.data(), read_buffer_size);
     if (n <= 0) { return true; }
 
-    if (!out(buf, static_cast<size_t>(n), r, 0)) { return false; }
+    if (!out(buf.data(), static_cast<size_t>(n), r, 0)) { return false; }
     r += static_cast<uint64_t>(n);
   }
 
@@ -1608,7 +1611,8 @@ bool read_content_without_length(Stream &strm,
 
 template <typename T>
 bool read_content_chunked(Stream &strm, T &x,
-                                 ContentReceiverWithProgress out) {
+                                 ContentReceiverWithProgress out,
+                                 size_t read_buffer_size) {
   const auto bufsiz = 16;
   char buf[bufsiz];
 
@@ -1627,7 +1631,8 @@ bool read_content_chunked(Stream &strm, T &x,
 
     if (chunk_len == 0) { break; }
 
-    if (!read_content_with_length(strm, chunk_len, nullptr, out)) {
+    if (!read_content_with_length(strm, chunk_len, nullptr, out,
+                                  read_buffer_size)) {
       return false;
     }
 
@@ -1717,7 +1722,8 @@ bool prepare_content_receiver(T &x, int &status,
 template <typename T>
 bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
                   Progress progress, ContentReceiverWithProgress receiver,
-                  bool decompress) {
+                  bool decompress,
+                  size_t read_buffer_size = CPPHTTPLIB_RECV_BUFSIZ) {
   return prepare_content_receiver(
       x, status, std::move(receiver), decompress,
       [&](const ContentReceiverWithProgress &out) {
@@ -1725,17 +1731,18 @@ bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
         auto exceed_payload_max_length = false;
 
         if (is_chunked_transfer_encoding(x.headers)) {
-          ret = read_content_chunked(strm, x, out);
+          ret = read_content_chunked(strm, x, out, read_buffer_size);
         } else if (!has_header(x.headers, "Content-Length")) {
-          ret = read_content_without_length(strm, out);
+          ret = read_content_without_length(strm, out, read_buffer_size);
         } else {
           auto len = get_header_value_u64(x.headers, "Content-Length", 0, 0);
           if (len > payload_max_length) {
             exceed_payload_max_length = true;
-            skip_content_with_length(strm, len);
+            skip_content_with_length(strm, len, read_buffer_size);
             ret = false;
           } else if (len > 0) {
-            ret = read_content_with_length(strm, len, std::move(progress), out);
+            ret = read_content_with_length(strm, len, std::move(progress), out,
+                                           read_buffer_size);
           }
         }
 
@@ -5164,7 +5171,7 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
     int dummy_status;
     if (!detail::read_content(strm, res, (std::numeric_limits<size_t>::max)(),
                               dummy_status, std::move(progress), std::move(out),
-                              decompress_)) {
+                              decompress_, read_buffer_size_)) {
       if (error != Error::Canceled) { error = Error::Read; }
       return false;
     }
@@ -5748,6 +5755,10 @@ void ClientImpl::set_read_timeout(time_t sec, time_t usec) {
 void ClientImpl::set_write_timeout(time_t sec, time_t usec) {
   write_timeout_sec_ = sec;
   write_timeout_usec_ = usec;
+}
+
+void ClientImpl::set_read_buffer_size(size_t size) {
+  read_buffer_size_ = size > 0 ? size : CPPHTTPLIB_RECV_BUFSIZ;
 }
 
 void ClientImpl::set_basic_auth(const std::string &username,
@@ -7007,6 +7018,10 @@ void Client::set_read_timeout(time_t sec, time_t usec) {
 
 void Client::set_write_timeout(time_t sec, time_t usec) {
   cli_->set_write_timeout(sec, usec);
+}
+
+void Client::set_read_buffer_size(size_t size) {
+  cli_->set_read_buffer_size(size);
 }
 
 void Client::set_basic_auth(const std::string &username,

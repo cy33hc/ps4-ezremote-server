@@ -12,10 +12,6 @@
 #include "config.h"
 
 #define FTP_CLIENT_BUFSIZ 1048576
-/* Smaller read buffer for Get(): libssh2 reads ahead ~4x the requested
- * buffer size, and each download also mallocs this buffer, so a smaller
- * value greatly reduces peak heap usage (libssh2 error -6 = ALLOC). */
-#define SFTP_READ_BUFSIZ 262144
 
 SFTPClient::SFTPClient()
 {
@@ -215,7 +211,7 @@ int SFTPClient::Get(const std::string &outputfile, const std::string &path, uint
         return 0;
     }
 
-    char *buff = (char *)malloc(SFTP_READ_BUFSIZ);
+    char *buff = (char *)malloc(read_buffer_size);
     if (buff == NULL)
     {
         FS::Close(out);
@@ -229,7 +225,7 @@ int SFTPClient::Get(const std::string &outputfile, const std::string &path, uint
 		libssh2_sftp_seek64(sftp_handle, offset);
 	}
 
-	while ((count = libssh2_sftp_read(sftp_handle, buff, SFTP_READ_BUFSIZ))!= 0)
+	while ((count = libssh2_sftp_read(sftp_handle, buff, read_buffer_size))!= 0)
 	{
 		if (count < 0)
 		{
@@ -277,17 +273,17 @@ int SFTPClient::GetRange(void *fp, DataSink &sink, uint64_t size, uint64_t offse
 
     libssh2_sftp_seek64(sftp_handle, offset);
 
-    char *buff = (char *)malloc(SFTP_READ_BUFSIZ);
+    char *buff = (char *)malloc(read_buffer_size);
     if (buff == nullptr)
     {
-        sprintf(response, "Failed to allocate %u bytes", SFTP_READ_BUFSIZ);
+        sprintf(response, "Failed to allocate %u bytes", read_buffer_size);
         return 0;
     }
 
     size_t bytes_remaining = size;
     while (bytes_remaining > 0)
     {
-        size_t bytes_to_read = std::min<size_t>(SFTP_READ_BUFSIZ, bytes_remaining);
+        size_t bytes_to_read = std::min<size_t>(read_buffer_size, bytes_remaining);
         int rc = libssh2_sftp_read(sftp_handle, buff, bytes_to_read);
 
         if (rc < 0)
