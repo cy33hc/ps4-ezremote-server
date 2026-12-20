@@ -11,7 +11,7 @@
 #include "server/http_server.h"
 #include "config.h"
 #include "util.h"
-#include "dbglogger.h"
+// #include "dbglogger.h"
 
 #define SCE_SYSTEM_SERVICE_EVENT_ON_RESUME  0x10000000u
 #define SCE_SYSTEM_SERVICE_EVENT_BEFORE_SLEEP 0x10000001u
@@ -128,8 +128,8 @@ int main(int argc, char *argv[])
 
     signal(SIGPIPE, SIG_IGN);
     
-    dbglogger_init();
-    dbglogger_log("If you see this you've set up dbglogger correctly.");
+    // dbglogger_init();
+    // dbglogger_log("If you see this you've set up dbglogger correctly.");
 
     CONFIG::LoadConfig();
     CONFIG::LoadPackageInstallHostData();

@@ -28,7 +28,6 @@
 #include "fs.h"
 #include "json_object_ref.h"
 #include "util.h"
-#include "dbglogger.h"
 
 #define SUCCESS_MSG "{ \"result\": { \"success\": true, \"error\": null } }"
 #define FAILURE_MSG "{ \"result\": { \"success\": false, \"error\": \"%s\" } }"
@@ -233,15 +232,11 @@ namespace HttpServer
         if (host_info.type == CLIENT_TYPE_GOOGLE)
         {
             GDriveClient *gclient = (GDriveClient*) client;
-            dbglogger_log("ezremote: pool connect type=%d url=%s", host_info.type, host_info.url.c_str());
-            int rc = gclient->Connect(host_info.url, host_info.username, host_info.password, host_info.refresh_token);
-            dbglogger_log("ezremote: pool connect rc=%d connected=%d", rc, (int)client->IsConnected());
+            gclient->Connect(host_info.url, host_info.username, host_info.password, host_info.refresh_token);
         }
         else
         {
-            dbglogger_log("ezremote: pool connect type=%d url=%s", host_info.type, host_info.url.c_str());
-            int rc = client->Connect(host_info.url, host_info.username, host_info.password);
-            dbglogger_log("ezremote: pool connect rc=%d connected=%d", rc, (int)client->IsConnected());
+            client->Connect(host_info.url, host_info.username, host_info.password);
         }
 
         if (host_info.type == CLIENT_TYPE_HTTP_SERVER &&
@@ -589,8 +584,6 @@ namespace HttpServer
 
         if (FS::SetSize(job->part_path, target) != 0)
         {
-            dbglogger_log("ezremote: prealloc FAILED %s target=%llu errno=%d",
-                          job->part_path.c_str(), (unsigned long long)target, errno);
             return false;
         }
 
@@ -613,8 +606,6 @@ namespace HttpServer
         ParallelPendingChunk *node = (ParallelPendingChunk *)malloc(sizeof(ParallelPendingChunk));
         if (node == nullptr)
         {
-            dbglogger_log("ezremote: queue piece malloc FAILED size=%llu data=%p",
-                          (unsigned long long)size, (void *)data);
             free(data);
             ParallelJobError(job, "worker out of memory (queue piece)");
             ParallelStop();
@@ -675,8 +666,6 @@ namespace HttpServer
                 ctx->staging = (char *)malloc(PARALLEL_DOWNLOAD_CHUNK_SIZE);
                 if (ctx->staging == nullptr)
                 {
-                    dbglogger_log("ezremote: worker %d staging malloc FAILED (%d bytes)",
-                                  ctx->part, PARALLEL_DOWNLOAD_CHUNK_SIZE);
                     ParallelJobError(ctx->job, "worker %d out of memory (staging)", ctx->part);
                     ParallelStop();
                     ctx->aborted = true;
@@ -730,8 +719,6 @@ namespace HttpServer
         // order are harmless.
         if (!ParallelEnsureAllocated(job, arg->start))
         {
-            dbglogger_log("ezremote: worker %d prealloc FAILED target=%llu errno=%d",
-                          arg->index, (unsigned long long)arg->start, errno);
             ParallelJobError(job, "part %d: cannot pre-allocate to %llu: %s",
                              arg->index, (unsigned long long)arg->start, strerror(errno));
             ParallelStop();
@@ -744,14 +731,12 @@ namespace HttpServer
         RemoteClient *client = AcquireRemoteClient(job->host_info, true);
         if (client == nullptr)
         {
-            dbglogger_log("ezremote: worker %d acquire FAILED (no client)", arg->index);
             // This partition cannot be downloaded; the job ends incomplete
             // and the part file stays behind for the next resume.
             ParallelJobError(job, "no connection available for worker %d", arg->index);
             return;
         }
         parallel_workers_acquired.fetch_add(1);
-        dbglogger_log("ezremote: worker %d acquired client=%p", arg->index, (void *)client);
         // Several workers run at once: keep the per-connection read buffer
         // small so the bounded memory stays bounded.
         client->SetReadBufferSize(DOWNLOAD_READ_BUFFER_SIZE);
@@ -784,13 +769,7 @@ namespace HttpServer
                 return !ctx.aborted;
             };
 
-            dbglogger_log("ezremote: worker %d attempt %d range [%llu,%llu)",
-                          arg->index, attempt, (unsigned long long)next_offset,
-                          (unsigned long long)arg->end);
             int range_ret = client->GetRange(job->src, sink, arg->end - next_offset, next_offset);
-            dbglogger_log("ezremote: worker %d attempt %d ret=%d published=%llu last=%s",
-                          arg->index, attempt, range_ret, (unsigned long long)ctx.published,
-                          client->LastResponse());
             if (range_ret == 1 &&
                 !ctx.aborted && !ParallelStopped() && !parallel_abort)
             {
@@ -845,8 +824,6 @@ namespace HttpServer
         }
 
         ReleaseRemoteClient(client, streamed);
-        dbglogger_log("ezremote: worker %d exit streamed=%d offset=%llu",
-                      arg->index, (int)streamed, (unsigned long long)next_offset);
     }
 
     static void *ParallelPartThread(void *argp)
@@ -869,8 +846,6 @@ namespace HttpServer
     {
         ParallelJob *job = (ParallelJob *)argp;
         ParallelState state;
-        dbglogger_log("ezremote: writer start parts=%llu size=%llu",
-                      (unsigned long long)job->num_parts, (unsigned long long)job->total_size);
         state.magic = PARALLEL_STATE_MAGIC;
         state.version = PARALLEL_STATE_VERSION;
         state.num_parts = (uint32_t)job->num_parts;
@@ -919,8 +894,6 @@ namespace HttpServer
 
             if (!wrote)
             {
-                dbglogger_log("ezremote: writer write FAILED offset=%llu size=%llu errno=%d",
-                              (unsigned long long)offset, (unsigned long long)size, errno);
                 ParallelJobError(job, "piece at %llu: write failed: %s",
                                  (unsigned long long)offset, strerror(errno));
                 free(node->data);
@@ -970,9 +943,6 @@ namespace HttpServer
             parallel_queue_tail = nullptr;
             parallel_queue_count = 0;
         }
-        dbglogger_log("ezremote: writer exit landed=%llu/%llu abort=%d stopped=%d",
-                      (unsigned long long)job->total_landed, (unsigned long long)job->total_size,
-                      (int)parallel_abort.load(), (int)ParallelStopped());
         return nullptr;
     }
 
@@ -1099,7 +1069,6 @@ namespace HttpServer
             RemoteClient *client = AcquireRemoteClient(item.host_info, true);
             if (client == nullptr)
             {
-                dbglogger_log("ezremote: resumable acquire FAILED (attempt %d)", attempt);
                 if (attempt + 1 < attempts)
                     sleep(1);
                 continue;
@@ -1137,9 +1106,6 @@ namespace HttpServer
             }
 
             int ret = client->Get(part, item.src_path.c_str(), offset);
-            dbglogger_log("ezremote: resumable Get %s offset=%llu ret=%d size=%lld last=%s",
-                          part.c_str(), (unsigned long long)offset, ret,
-                          (long long)FS::GetSize(part), client->LastResponse());
             bool done = (ret == 1) &&
                         (item.file_size == 0 || FS::GetSize(part) == (int64_t)item.file_size);
 
@@ -1378,9 +1344,6 @@ namespace HttpServer
             Util::Notify("Resuming %s at %.2f MB", dest_path.c_str(),
                          already / (1024.0 * 1024.0));
 
-        dbglogger_log("ezremote: parallel start %s size=%llu threads=%d retries=%d resume=%d already=%llu",
-                      dest_path.c_str(), (unsigned long long)total_size, num_threads, retries,
-                      (int)resume, (unsigned long long)already);
 
         {
             int64_t on_disk = FS::GetSize(part);
@@ -1421,7 +1384,6 @@ namespace HttpServer
         pthread_t writer_thread;
         int writer_res = pthread_create(&writer_thread, NULL, ParallelWriterThread, &job);
         bool writer_ok = (writer_res == 0);
-        dbglogger_log("ezremote: writer thread create rc=%d", writer_res);
         if (!writer_ok)
         {
             // Without the writer nothing can be landed. Fall back to the
@@ -1450,9 +1412,6 @@ namespace HttpServer
             // Claim the worker slot before the thread can run, so a worker
             // that fails to start is still accounted for.
             int res = pthread_create(&thread_ids[num_workers], NULL, ParallelPartThread, &args[i]);
-            dbglogger_log("ezremote: worker %d spawn [%llu,%llu) resume_at=%llu rc=%d",
-                          i, (unsigned long long)args[i].start, (unsigned long long)args[i].end,
-                          (unsigned long long)args[i].resume_at, res);
             if (res != 0)
             {
                 ParallelJobError(&job, "failed to start worker %d", i);
@@ -1477,10 +1436,6 @@ namespace HttpServer
 
         bool all_done = (job.total_landed == total_size) && !ParallelStopped();
 
-        dbglogger_log("ezremote: parallel end %s all_done=%d landed=%llu/%llu acquired=%d stopped=%d error=%s",
-                      dest_path.c_str(), (int)all_done, (unsigned long long)job.total_landed,
-                      (unsigned long long)total_size, parallel_workers_acquired.load(),
-                      (int)ParallelStopped(), job.error);
 
         if (all_done)
         {
@@ -2159,7 +2114,7 @@ namespace HttpServer
             dbglogger_log("%s", log(req, res).c_str());
         });
         */
-       
+
         svr->set_payload_max_length(1024 * 1024 * 12);
         svr->set_tcp_nodelay(true);
         svr->set_mount_point("/", "/");
