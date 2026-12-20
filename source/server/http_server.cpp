@@ -38,8 +38,8 @@
 // Background downloads run several workers at once, so each keeps its
 // per-connection read buffer small; the package install streams a single
 // file to the installer and benefits from larger reads.
-#define DOWNLOAD_READ_BUFFER_SIZE (64 * 1024)
-#define PKG_INSTALL_READ_BUFFER_SIZE (512 * 1024)
+#define DOWNLOAD_READ_BUFFER_SIZE (128 * 1024)
+#define PKG_INSTALL_READ_BUFFER_SIZE (128 * 1024)
 #define MIN(a,b) (((a)<(b))?(a):(b))
 
 // Structure required by sceSystemServiceLaunchApp
@@ -436,9 +436,11 @@ namespace HttpServer
     #define PARALLEL_STATE_MAGIC 0x455A5044u // "EZPD"
     #define PARALLEL_STATE_VERSION 1u
 
-    // Hard cap on parallel workers: the PS4 server heap is very small, so
-    // whatever the client requests (or the fallback below) is clamped to 3.
-    #define MAX_PARALLEL_DOWNLOAD_THREADS 3
+    // Fallback worker count and retries used when a download does not carry
+    // its own (see BgDownloadThreads/BgDownloadRetries). The client uses a
+    // default of 2 with a maximum of 6; 4 workers keep the bounded memory at
+    // roughly 12 MB on the PS4.
+    #define MAX_PARALLEL_DOWNLOAD_THREADS 6
     #define EZ_SERVER_PARALLEL_DOWNLOAD_THREADS 3
     #define EZ_SERVER_PARALLEL_DOWNLOAD_RETRIES 3
 
@@ -1768,7 +1770,13 @@ namespace HttpServer
                     download_data.retries = json_object_get_int(retries_obj);
                 json_object *threads_obj = json_object_object_get(jobj, "num_of_threads");
                 if (threads_obj != nullptr)
-                    download_data.num_of_threads = json_object_get_int(threads_obj);
+                {
+                    int threads = json_object_get_int(threads_obj);
+                    // Cap the requested worker count at the server maximum.
+                    if (threads > MAX_PARALLEL_DOWNLOAD_THREADS)
+                        threads = MAX_PARALLEL_DOWNLOAD_THREADS;
+                    download_data.num_of_threads = threads;
+                }
 
                 if (download_data.host_info.url.empty() || download_data.src_path.empty() || download_data.dest_path.empty())
                 {
